@@ -222,6 +222,7 @@ export default async function (ctx) {
       let shiftedBlock = null;     // 本轮已经 shift 出去的时间块（出错要还回去）
       let searchFailed = false;
       let staleOnly = 0;           // 连续「返回了图但全都看过」的页数
+      let rawGot = 0;              // 源站这一块总共回了多少条（判断素材厚薄用，和「看不看过」无关）
       const maxPages = bag.exhaustedAt ? 1 : 6;   // 库尽后的重搜只取 1 页（原来读的是局部 cfg.lightRetry，恒为 6）
       while (pages < maxPages && acc.length < cfg.bagSize && searches < 6) {
         try {
@@ -256,6 +257,7 @@ export default async function (ctx) {
           writeJSON(ctx, poolKey, pool);
 
           const got = (res.fresh && res.fresh.length) ? res.fresh : (res.items || []);
+          rawGot += got.length;
           const unseen = got.filter(it => !historySet.has(String(it.uid)) && !badSet.has(String(it.uid)));
           const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
           if (!unseen.length && ((res.stale && res.stale.length) || (got && got.length))) sawStale = true;
@@ -277,6 +279,12 @@ export default async function (ctx) {
           if (shiftedBlock) bag.blocks.unshift(shiftedBlock);
           break;
         }
+      }
+      // 库尽状态下补袋毫无意义（袋里只会装回看过的图），
+      // 不在这里刹住的话，外层循环还能再跑 3 轮 → 一次刷新 4 次轻量搜索
+      if (!acc.length && bag.exhaustedAt) {
+        writeJSON(ctx, bagKey(cfg), bag);
+        break;
       }
       // 联网失败：这跟「素材太薄」不是一回事，直接收工去走回放，
       // 绝不能顺手把 noMonth 打开（否则断网几次之后切块就永久关了）
@@ -305,9 +313,10 @@ export default async function (ctx) {
       bag.emptyBlocks = 0;
       const uniq = dedupeVariants(acc, cfg.variantDedupe, cfg.artistCap);
       bag.items = (cfg.weighted ? weightedShuffle(uniq, cfg.weightK) : shuffleArr(uniq)).slice(0, cfg.bagSize);
-      // 只有在「源站这一块本来就没什么图」时才放弃切块。
-      // 注意要按 acc（去重前）判断：按画师上限砍掉大半属于正常现象，不该把月切块关掉
-      bag.noMonth = acc.length < Math.min(12, cfg.bagSize);
+      // 只有在「源站这一块本来就没什么图」时才放弃切块：
+      // 用 rawGot（源站回的总条数），而不是 acc（过滤/去重后的未看过数）——
+      // 后者在「这一块大部分都看过了」时也会很小，会误关月切块
+      bag.noMonth = rawGot < Math.min(12, cfg.bagSize);
       writeJSON(ctx, bagKey(cfg), bag);
       if (!bag.items.length) break;
     }
@@ -435,6 +444,7 @@ export default async function (ctx) {
   shown[String(candidate.uid)] = {
     s: candidate.sample, w: candidate.sampleW, h: candidate.sampleH, m: shortSideOf(candidate),
     i: candidate.id, r: candidate.rating, l: cfg.ratioLabel, f: filterSig(cfg),
+    z: Math.round((candidate.sampleSize || 0) / 1024), t: candidate.created || 0,
     // 回放出来的条目要保住「当初是放宽档」的标记，否则每轮换一次就退化成严格档、然后卡死
     x: (meta.rl || candidate.x) ? 1 : 0,
     d: candidate.site === 'konachanR18' ? 1 : 0
@@ -746,6 +756,8 @@ function expandShown(uid, raw) {
     sampleW: raw.w || raw.sampleW || 0,
     sampleH: raw.h || raw.sampleH || 0,
     minSide: raw.m || 0,
+    sampleSize: (raw.z || 0) * 1024,
+    created: raw.t || 0,
     rating: raw.r || raw.rating || '',
     rl: raw.l !== undefined ? raw.l : raw.rl,
     f: raw.f,
@@ -776,6 +788,12 @@ function fitsCfg(it, cfg, ratioLoose) {
   const shortSide = shortSideOf(it);
   if (shortSide && shortSide < cfg.minW) return false;
   if (it.sampleSize && it.sampleSize / 1024 > HARD_LIMIT_KB) return false;
+  // 时段/成熟期：跟着用户当前设置走（回放的图可能来自很久以前换过的时段）
+  if (cfg.matureAt && it.created && it.created * 1000 > cfg.matureAt) return false;
+  if (cfg.periodDays > 0 && it.created) {
+    const lo = Date.now() - cfg.periodDays * 86400000;
+    if (it.created * 1000 < lo) return false;
+  }
   return true;
 }
 
@@ -817,7 +835,7 @@ function sameMeta(a, b) {
 function variantCfg(cfg, meta) {
   const c = Object.assign({}, cfg);
   const pd = meta.pd || 0;
-  if (pd !== effPeriod(cfg)) {
+  if (pd !== effPeriod(cfg) && !cfg.monthLock) {
     c.periodDays = pd;
     c.dateFilter = dateFilterFor(pd, c.matureAt);
   }
@@ -835,7 +853,9 @@ function buildAttempts(cfg, plan) {
   const withTags = cfg.tags.length > 0;
   const list = [];
 
-  // 上次刷新成功的档位先试一次（避免每次刷新都重走整条链）
+  // 上次刷新成功的档位先试一次（避免每次刷新都重走整条链）。
+  // 注意：月切块时这条仍然保留，但 variantCfg 里不再改写 dateFilter
+  // （否则第一档就查了整个放宽时段、当前块却被消耗掉了）。
   if (plan && !sameMeta(plan, strict)) {
     list.push({ cfg: variantCfg(cfg, plan), useTags: !plan.tf, meta: plan });
   }
