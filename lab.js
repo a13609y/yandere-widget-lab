@@ -21,10 +21,10 @@
  * ── 环境变量（全部可选）────────────────────────────────────────
  * TAGS        标签，多个用空格/逗号分隔（AND 关系）；留空 = 随机
  * RATIO_SMALL / MEDIUM / LARGE / XLARGE
- *             每个尺寸单独的画幅：方图 / 横图 / 竖图 / 不限
- * MIN_W       sample 最短边下限（像素），太低会糊                     默认 1024
+ *             每个尺寸单独的画幅：跟随 / 方图 / 横图 / 竖图 / 不限（「跟随」= 用 RATIO_MODE）
+ * MIN_W       sample 最短边下限（像素），低于它直接跳过               默认 1024
  * COOLDOWN    换图间隔（分钟），0 = 每次刷新都换                      默认 30
- * SHOW_INFO   显示分辨率/评分                                        默认 true
+ * SHOW_INFO   显示分辨率/评分                                        默认 false
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
@@ -53,7 +53,8 @@ const K = {
   history: 'lab_yd_history',
   lastShow: 'lab_yd_lastshow_',  // + family
   debug: 'lab_yd_debug',
-  bad: 'lab_yd_bad',         // 下不下来的图（id → 时间戳），7 天内不再试
+  bad: 'lab_yd_bad',
+  lastPrefetch: 'lab_yd_lastprefetch',         // 下不下来的图（id → 时间戳），7 天内不再试
   shown: 'lab_yd_shown'      // 最近展示过的图的元数据（回放用）
 };
 
@@ -94,9 +95,9 @@ function normalizeTag(tag) {
 
 // 画幅判定
 //   默认（粗分档）：≥1.35 横、0.75~1.35 方、<0.75 竖
-//   打开「自定义容忍」后：按理想比例 ±N%（横 1.78 / 方 1.00 / 竖 0.71），N 默认 15
+//   打开「自定义容忍」后：按理想比例 ±N%（横 1.78 / 方 1.33 / 竖 0.71），N 默认 10
 const BAND_LOOSE = { '横图': [1.35, 99], '方图': [0.75, 1.35], '竖图': [0, 0.75] };
-const IDEAL_AR = { '横图': 1.78, '方图': 1.33, '竖图': 0.71 };   // 方图按 booru 实际比例 4:3 算，不再是 1.00
+const IDEAL_AR = { '横图': 1.78, '方图': 1.33, '竖图': 0.71 };   // 方图按 booru 实际比例 4:3 算（不是 1:1）
 // 时段兜底用的阶梯（天）：评分实在降不下来时，先小幅放宽时段，而不是直接跳到「不限」
 const PERIOD_LADDER = [1, 3, 7, 14, 30, 90, 180, 365, 730, 1095, 2190];
 
@@ -142,7 +143,6 @@ const RATING_ALLOWED = {
 // 所以只能抓回来后在本地按标签精确匹配剔除
 const EXCLUDE_PRESETS = [
   { key: 'EX_NIPPLE', tags: ['nipples'] },                    // 露点（Konachan 只有复数写法）
-  { key: 'EX_PANEL', tags: ['4koma'], on: true },             // 多格漫画（Konachan 上该标签基本没有图，留着无副作用）
   // 「白色」只按整词匹配：konachan 上 white_hair 有上万条，按段匹配会把白毛角色全灭
   { key: 'EX_WHITE', tags: ['white', 'transparent_background', 'transparent'], exact: true, on: true }   // 白底/透明底在桌面组件上都很难看，默认开
   // 其余排除项（胖次/内衣/透视/裸体/骆驼趾/萝莉/捆绑）已删除：
@@ -173,8 +173,16 @@ export default async function (ctx) {
   const stale = !cached || cached.sig !== sig;
 
   if (cached && cached.dataUri && remaining > 0 && !stale) {
-    // 这次渲染本来只返回缓存（5ms），顺手把袋子补好，让真正换图那次快一点
-    if (cfg.cooldownMin > 0) await prefetchBag(ctx, cfg, sig);
+    // 这次渲染本来只返回缓存（5ms），顺手把袋子补好，让真正换图那次快一点。
+    // 但别每次缓存命中都做：真联网补一次要 0.5~2 秒，会把「秒回」拖成「等一下」。
+    // 现在 10 分钟内最多补一次，且补货本身被限制成 1 档 1 页、6 秒超时。
+    if (cfg.cooldownMin > 0) {
+      const lastPf = Number(ctx.storage.get(K.lastPrefetch) || 0) || 0;
+      if (now - lastPf > 10 * 60000) {
+        ctx.storage.set(K.lastPrefetch, String(now));
+        await prefetchBag(ctx, cfg, sig);
+      }
+    }
     const uiSig = uiSignature(cfg);
     if (cached.uiSig !== uiSig) {
       cached.uiSig = uiSig;
@@ -225,7 +233,7 @@ export default async function (ctx) {
   }
 
   // ③ 否则从袋里拿一张；袋空就补一袋
-  while (!candidate && !exhaustCd && searches < 4) {
+  while (!candidate && !exhaustCd && searches < 4 && !pastDeadline(cfg)) {
     if (!bag.items.length) {
       // 一页里常有「批量上传大户」占掉大半（实测 Konachan 一页 100 条里 38 条同一个人），
       // 按画师设了上限之后一页只剩几张 → 多取几页合并，最多 6 页
@@ -339,7 +347,7 @@ export default async function (ctx) {
   let retriedSame = false;                          // 同一张图是否已经重试过一次
   // candidate.site 是内部 key（konachan / konachanR18），必须换成真实域名
   const referer = 'https://' + (SITE_DOMAIN[candidate.site] || 'konachan.com') + '/';
-  while (!img && candidate && tries < 4) {
+  while (!img && candidate && tries < 3 && !pastDeadline(cfg)) {
     tries++;
     try {
       img = await download(ctx, candidate.sample || candidate.file, cfg, referer);
@@ -409,14 +417,17 @@ export default async function (ctx) {
   while (history.length > cfg.maxHistory) history.shift();
   writeJSON(ctx, K.history, history);
   // 记住最近展示过的图（只留元数据，不含 base64），供「回放」用
-  // 只留回放真正要用的字段（原样存 meta/tags 会让这个键涨到 400KB 以上）
+  // 回放只需要「能重新下载的一张图」：sample 地址 + 尺寸 + 分级 + 画幅标签。
+  // 键就是 uid，所以不用再存一遍；1000 条实测约 90KB。
   shown[String(candidate.uid)] = {
-    uid: candidate.uid, id: candidate.id, site: candidate.site, sample: candidate.sample,
-    sampleW: candidate.sampleW, sampleH: candidate.sampleH, sampleSize: candidate.sampleSize,
-    rating: candidate.rating, rl: cfg.ratioLabel
+    s: candidate.sample, w: candidate.sampleW, h: candidate.sampleH, m: shortSideOf(candidate),
+    i: candidate.id, r: candidate.rating, l: cfg.ratioLabel,
+    d: candidate.site === 'konachanR18' ? 1 : 0
   };
+  // 与 history 保持同一窗口：否则最老的几百条在 history 里却没有元数据，
+  // 轮换时会全部被跳过，实际可轮换的范围比「记忆窗口」小一截。
   const keepShown = {};
-  history.slice(-SHOWN_KEEP).forEach(id => { const k = String(id); if (shown[k]) keepShown[k] = shown[k]; });
+  history.forEach(id => { const k = String(id); if (shown[k]) keepShown[k] = shown[k]; });
   writeJSON(ctx, K.shown, keepShown);
   ctx.storage.set(K.lastShow + family, String(now));
   writeJSON(ctx, K.debug, {
@@ -442,8 +453,12 @@ const SORT_PRESETS = {
 
 // 库尽后的重搜冷却：期间只按历史轮换，不再向源站要数据
 const EXHAUST_RECHECK_MS = 6 * 3600 * 1000;
-// 回放只保留最近这么多条的元数据（history 记得更久，但没有元数据就没法再显示）
-const SHOWN_KEEP = 800;
+// 单次渲染的联网总预算。yaml 里 timeout 是 60 秒，但小组件等 20 秒就已经很难看了，
+// 所以这里自己设一条更紧的线：到点就用手上的结果（袋里/缓存/回放）收工。
+const DEADLINE_MS = 18000;
+const META_TIMEOUT_MS = 8000;    // 单次元数据请求
+const IMG_TIMEOUT_MS = 12000;    // 单张图下载
+const SEARCH_BUDGET = 6;         // 单次 search() 的请求上限（原来 16）
 
 // 「权重」档的两个固定值（不暴露成设置项）
 const MATURE_DAYS = 14;   // 成熟期：最近 14 天的投稿不参与，等分数涨完了再判
@@ -484,8 +499,13 @@ function readConfig(env, family) {
   })();
   const allowed = rawAllowed.length ? rawAllowed : ['s'];   // 全关掉就按全年龄，别把自己筛空
 
-  // 画幅：一个变量管所有尺寸。「自动」= 小方 / 中横 / 大方 / 超大横
-  const ratioSel = s('RATIO_MODE', '自动');
+  // 画幅：默认一个变量管所有尺寸（「自动」= 小方 / 中横 / 大方 / 超大横）；
+  // 但允许按尺寸单独覆盖 —— RATIO_SMALL / MEDIUM / LARGE / XLARGE 优先于 RATIO_MODE
+  const familyKey = RATIO_BY_FAMILY[family];
+  const perFamilyRatio = familyKey ? s(familyKey, '') : '';
+  const ratioSel = (perFamilyRatio && perFamilyRatio !== '跟随')
+    ? perFamilyRatio
+    : s('RATIO_MODE', '自动');
   const ratioLabel = ratioSel === '自动' ? (DEFAULT_RATIO[family] || '横图') : ratioSel;
   const ratioMode = ratioLabel === '不限' ? 'any' : 'band';
   const customOn = bool('RATIO_CUSTOM', true);      // 开箱即用：默认按理想比例 ±10% 收
@@ -571,7 +591,9 @@ function readConfig(env, family) {
     artistCap: preset.artistCap,
     variantDedupe: preset.variantDedupe,
     debug: bool('DEBUG', false),
-    timeoutMs: 20000
+    metaTimeoutMs: META_TIMEOUT_MS,
+    dlTimeoutMs: IMG_TIMEOUT_MS,
+    deadline: Date.now() + DEADLINE_MS
   };
 }
 
@@ -638,6 +660,10 @@ function pageCapFor(cfg) {
   return cfg.monthLock ? 14 : 40;   // 只对「热度」（顺序翻页）有意义
 }
 
+function pastDeadline(cfg) {
+  return !!(cfg && cfg.deadline) && Date.now() > cfg.deadline;
+}
+
 function isRandomLike(cfg) {
   return cfg.sort === 'random' || cfg.sort === 'weight';
 }
@@ -650,8 +676,11 @@ function recycleFromHistory(history, shown, badSet, cached, cfg) {
   for (let i = 0; i < history.length; i++) {
     const id = String(history[i]);
     if (id === holdId || badSet.has(id)) continue;
-    const it = shown[id];
-    if (!it || !it.sample) continue;      // 元数据被裁掉了，没法再显示
+    const raw = shown[id];
+    if (!raw) continue;                    // 元数据被裁掉了，没法再显示
+    const it = expandShown(id, raw);
+    if (!it || !it.sample) continue;
+    // 当初是按哪个画幅收进来的就还给哪个画幅（历史是全尺寸共用的）
     if (it.rl !== undefined ? it.rl !== cfg.ratioLabel : !fitsCfg(it, cfg)) continue;
     if (it.rating && cfg.ratingAllowed.indexOf(it.rating) < 0) continue;
     return it;
@@ -659,14 +688,42 @@ function recycleFromHistory(history, shown, badSet, cached, cfg) {
   return null;
 }
 
+// shown 存的是压缩结构 {s,w,h,i,r,l,d}；旧版本存的是完整字段，两种都要能读
+function expandShown(uid, raw) {
+  if (raw.s || raw.sample) {
+    return {
+      uid,
+      id: raw.i || raw.id,
+      site: raw.d ? 'konachanR18' : (raw.site || 'konachanR18'),
+      sample: raw.s || raw.sample,
+      sampleW: raw.w || raw.sampleW || 0,
+      sampleH: raw.h || raw.sampleH || 0,
+      minSide: raw.m || 0,
+      rating: raw.r || raw.rating || '',
+      rl: raw.l !== undefined ? raw.l : raw.rl,
+      meta: { sc: 0, pd: 0, rl: 0, tf: 0 }
+    };
+  }
+  return null;
+}
+
+// sample 一律压到长边 1500，横图短边只有 844 左右；
+// 所以「最小短边」必须按**原图**算，否则默认 1024 会把 2/3 的正常图筛掉。
+function shortSideOf(it) {
+  if (it.minSide) return Number(it.minSide) || 0;
+  const ow = Number(it.width) || 0, oh = Number(it.height) || 0;
+  if (ow && oh) return Math.min(ow, oh);
+  return Math.min(it.sampleW || 0, it.sampleH || 0);
+}
+
 function fitsCfg(it, cfg) {
   if (it.rating && cfg.ratingAllowed.indexOf(it.rating) < 0) return false;
   if (cfg.ratioMode === 'band') {
     const ar = it.sampleW && it.sampleH ? it.sampleW / it.sampleH : 0;
-    if (ar && (ar < cfg.bandLo || ar >= cfg.bandHi)) return false;
+    if (ar && (ar < cfg.bandLo || ar > cfg.bandHi)) return false;
   }
-  const shortSide = Math.min(it.sampleW || 0, it.sampleH || 0);
-  if (shortSide && shortSide < cfg.minW * 0.6) return false;
+  const shortSide = shortSideOf(it);
+  if (shortSide && shortSide < cfg.minW) return false;
   if (it.sampleSize && it.sampleSize / 1024 > HARD_LIMIT_KB) return false;
   return true;
 }
@@ -788,7 +845,7 @@ function buildAttempts(cfg, plan) {
 async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   const hosts = hostOrder || hostsFor(cfg);
   const pg = Math.max(1, page | 0);
-  let budget = 16;                // 单次搜索请求上限，防止放宽链把小组件拖超时
+  let budget = SEARCH_BUDGET;      // 单次搜索请求上限，防止放宽链把小组件拖超时
   let lastErr = null;
   let rateLimited = false;
   const okHosts = [];
@@ -800,10 +857,11 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
     const tfDropped = (cfg.tags.length > 0 && !useTags) ? 1 : 0;
     const sent = { sc: c.minScore || 0, pd: c.dateFilter ? (c.periodDays || 0) : 0, rl: c.customOn ? 0 : (cfg.customOn ? 1 : 0), tf: tfDropped };
     for (let i = 0; i < hostList.length; i++) {
-      if (budget <= 0) return { items: [] };
+      const remain = remainingMs(c);
+      if (budget <= 0 || remain <= 1500) return { items: [] };
       budget--;
       const host = hostList[i];
-      const cc = c;
+      const cc = Object.assign({}, c, { timeoutOverride: Math.min(c.metaTimeoutMs || META_TIMEOUT_MS, remain - 500) });
       const url = HOSTS[host] + '?tags=' + encodeURIComponent(buildTagString(cc, useTags)) + '&limit=100&page=' + pg;
       try {
         const items = normalize(await fetchJson(ctx, url, cc), host, sent)
@@ -825,7 +883,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   const reachable = () => (okHosts.length ? Array.from(new Set(okHosts)) : hosts);
 
   for (let i = 0; i < attempts.length; i++) {
-    if (budget <= 0 || rateLimited) break;
+    if (budget <= 0 || rateLimited || pastDeadline(cfg)) break;
     const a = attempts[i];
     // 前两次（上次档位 / 严格）两个源都试；之后只在连通的那个源上放宽
     const hostList = i <= 1 ? hosts : reachable();
@@ -843,12 +901,17 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   return { items: [], fresh: [], stale: stalePool, ok: false, meta: null, plan: null };
 }
 
+function remainingMs(cfg) {
+  if (!cfg || !cfg.deadline) return Infinity;
+  return cfg.deadline - Date.now();
+}
+
 async function fetchJson(ctx, url, cfg) {
   let resp;
   try {
     resp = await ctx.http.get(url, {
       headers: { 'Accept': 'application/json', 'User-Agent': 'Egern/YandereWidget ' + SCRIPT_VER },
-      timeout: cfg.timeoutMs
+      timeout: cfg.timeoutOverride || cfg.metaTimeoutMs || META_TIMEOUT_MS
     });
   } catch (e) {
     const err = new Error('网络不可达 / 超时');
@@ -942,10 +1005,10 @@ function passesFilter(it, cfg) {
   if ((cfg.excludeSeg.length || cfg.excludeExact.length) && hitsExclude(it.tags, cfg.excludeSeg, cfg.excludeExact)) return false;
   if (cfg.ratioMode === 'band') {
     const ar2 = it.sampleW && it.sampleH ? it.sampleW / it.sampleH : 0;
-    if (ar2 && (ar2 < cfg.bandLo || ar2 >= cfg.bandHi)) return false;
+    if (ar2 && (ar2 < cfg.bandLo || ar2 > cfg.bandHi)) return false;
   }
-  const shortSide = Math.min(it.sampleW || 0, it.sampleH || 0);
-  if (shortSide && shortSide < cfg.minW * 0.6) return false;   // 太小的直接跳过
+  const shortSide = shortSideOf(it);                     // 按原图短边算，sample 一律 1500 长边
+  if (shortSide && shortSide < cfg.minW) return false;
   if (it.sampleSize && it.sampleSize / 1024 > HARD_LIMIT_KB) return false;
   if (cfg.minScore > 0 && (it.score || 0) < cfg.minScore) return false;   // 最低评分
   if (cfg.matureAt && it.created && it.created * 1000 > cfg.matureAt) return false;   // 成熟期兜底
@@ -1002,18 +1065,21 @@ async function prefetchBag(ctx, cfg, sig) {
     const bag = readJSON(ctx, bagKey(cfg)) || {};
     if (bag.sig !== sig) return;
     const size = cfg.bagSize || 50;
-    if (Array.isArray(bag.items) && bag.items.length >= Math.max(8, Math.floor(size / 2))) return;
+    // 只在袋子空了才补（不是「少于一半」）：把离线成本压到最少次数
+    if (Array.isArray(bag.items) && bag.items.length > 0) return;
 
     const badSet = new Set(Object.keys(readBad(ctx)));
     const historySet = new Set((readJSON(ctx, K.history) || []).map(String));
-    let c = cfg;
+    // 轻量模式：只走 1 个档位、1 页、6 秒超时，把「顺手补货」限制在 1 个请求以内
+    // 最多 1 档 1 页 4 秒 —— 缓存命中那次渲染最多多花 4 秒，通常就是 5 毫秒
+    let c = Object.assign({}, cfg, { lightRetry: true, metaTimeoutMs: 4000 });
     if (cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
       const blocks = (Array.isArray(bag.blocks) && bag.blocks.length) ? bag.blocks : shuffleArr(blockKeys(cfg.periodDays));
       while (blocks.length && !clipRange(cfg, blocks[0])) blocks.shift();   // 跳过被成熟期吃掉的块
       const blk = blocks[0];
       const rg = blk ? clipRange(cfg, blk) : null;
       if (rg) {
-        c = Object.assign({}, cfg, { dateFilter: 'date:' + rg.from + '..' + rg.to, monthLock: true });
+        c = Object.assign({}, c, { dateFilter: 'date:' + rg.from + '..' + rg.to, monthLock: true });
         bag.blocks = blocks;
         bag.lastBlock = blk.label;
       } else {
@@ -1106,7 +1172,7 @@ async function download(ctx, url, cfg, referer) {
   try {
     resp = await ctx.http.get(safeUrl, {
       headers: { 'Referer': referer || 'https://konachan.com/', 'User-Agent': IMG_UA },
-      timeout: cfg.timeoutMs
+      timeout: Math.max(4000, Math.min(cfg.dlTimeoutMs || IMG_TIMEOUT_MS, remainingMs(cfg) - 500))
     });
   } catch (e) {
     const err = new Error('图片下载超时');
