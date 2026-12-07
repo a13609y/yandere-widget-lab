@@ -257,7 +257,7 @@ export default async function (ctx) {
           writeJSON(ctx, poolKey, pool);
 
           const got = (res.fresh && res.fresh.length) ? res.fresh : (res.items || []);
-          rawGot += (res.items || []).length;   // 源站这一页回了多少条（不是「没看过」那几条）
+          rawGot += res.raw || 0;               // 源站这一页回了多少条（过滤前，不是「没看过」那几条）
           const unseen = got.filter(it => !historySet.has(String(it.uid)) && !badSet.has(String(it.uid)));
           const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
           if (!unseen.length && ((res.stale && res.stale.length) || (got && got.length))) sawStale = true;
@@ -491,8 +491,8 @@ const EXHAUST_RECHECK_MS = 6 * 3600 * 1000;
 const DEADLINE_MS = 18000;
 const META_TIMEOUT_MS = 8000;    // 单次元数据请求
 const IMG_TIMEOUT_MS = 12000;    // 单张图下载
-const SEARCH_BUDGET = 6;         // 单次 search() 的请求上限（原来 16）
-const MAX_REQ_PER_RENDER = 8;    // 单次渲染的元数据请求总上限（放宽链会一层层叠）
+const SEARCH_BUDGET = 8;         // 单次 search() 的请求上限：放宽链最多 8 档，设 6 会永远跑不到最后两档
+const MAX_REQ_PER_RENDER = 10;   // 单次渲染的元数据请求总上限（放宽链会一层层叠，要 ≥ 档位数）
 
 // 「权重」档的两个固定值（不暴露成设置项）
 const MATURE_DAYS = 14;   // 成熟期：最近 14 天的投稿不参与，等分数涨完了再判
@@ -871,7 +871,8 @@ function variantCfg(cfg, meta) {
 // 依次尝试的档位序列：
 //   上次成功的档位（月切块时只放宽画幅/标签，不改日期）
 //   → 严格 → 去标签（仅设了标签时）→ 粗分档（仅开了自定义容忍时）
-//   → 时段阶梯 3 档 + 时段不限兜底（仅当有时段过滤、且没走月切块时才会加这几档）
+//   → 时段阶梯「最多 3 档」（时段已经很长时可能只有 1 档）
+//     + 时段兜底「放宽到不限」（仅当有时段过滤、且没走月切块时才加；权重档仍保留 14 天成熟期）
 function buildAttempts(cfg, plan) {
   const strict = strictMeta(cfg);
   const withTags = cfg.tags.length > 0;
@@ -913,6 +914,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   const okHosts = [];
 
   const stalePool = [];        // 这一档有图、但全被防重复窗口挡住了 → 当作「库尽」，往下放宽
+  let maxRaw = 0;              // 本轮各页里「源站回了多少条」的最大值（过滤前）
 
   const call = async (c, useTags, hostList) => {
     // tf = 这次查询是否把用户标签丢了（没有标签时不算丢）
@@ -931,12 +933,15 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
       const cc = Object.assign({}, c, { timeoutOverride: Math.min(c.metaTimeoutMs || META_TIMEOUT_MS, remain - 500) });
       const url = HOSTS[host] + '?tags=' + encodeURIComponent(buildTagString(cc, useTags)) + '&limit=100&page=' + pg;
       try {
-        const items = normalize(await fetchJson(ctx, url, cc), host, sent)
+        const data = await fetchJson(ctx, url, cc);
+        const rawLen = Array.isArray(data) ? data.length : 0;    // 源站回了几条（过滤前）
+        if (rawLen > maxRaw) maxRaw = rawLen;
+        const items = normalize(data, host, sent)
           .filter(it => passesFilter(it, c) && !(skipSet && skipSet.has(String(it.uid))));   // 下不来的图当不存在，好让放宽链继续往下走（注意键是 uid/md5，不是 post id）
         okHosts.push(host);
         if (!items.length) continue;
         const fresh = historySet ? items.filter(it => !historySet.has(String(it.uid))) : items;
-        if (fresh.length) return { items, fresh, host, meta: sent };
+        if (fresh.length) return { items, fresh, host, meta: sent, raw: rawLen };
         stalePool.push.apply(stalePool, items);   // 全看过 → 记下来兜底，同时让链继续降档
       } catch (e) {
         lastErr = e;              // 某个源挂了 → 试下一个
@@ -965,7 +970,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   }
   // 只要有源正常回过（哪怕 0 条），就不算失败；偶发超时不该让整个组件显示「加载失败」
   if (lastErr && (okHosts.length === 0 || rateLimited)) throw lastErr;
-  return { items: [], fresh: [], stale: stalePool, ok: false, meta: null, plan: null };
+  return { items: [], fresh: [], stale: stalePool, ok: false, meta: null, plan: null, raw: maxRaw };
 }
 
 function remainingMs(cfg) {
@@ -1174,7 +1179,7 @@ async function prefetchBag(ctx, cfg, sig) {
 }
 
 // 同一个画师常一次上传一整套（草稿/差分/裁切），md5 不同但看起来一样。
-// 这里按「同 pixiv 作品 / 父子变体 / 同画师」三道筛，一袋里每个画师最多留 1 张。
+// 这里按「同 pixiv 作品 / 父子变体」筛，另外限制「一袋里同一画师最多 N 张」（N 按排序取 8/6/8）。
 function dedupeVariants(list, doVariant, artistCap) {
   const srcSeen = {};
   const artistSeen = {};
@@ -1269,7 +1274,13 @@ async function download(ctx, url, cfg, referer) {
     || (bytes[0] === 0x89 && bytes[1] === 0x50)
     || (bytes[0] === 0x47 && bytes[1] === 0x49)
     || (bytes[8] === 0x57 && bytes[9] === 0x45);
-  if (bytes.byteLength < 1024 || !looksImage) {
+  if (bytes.byteLength < 1024) {
+    const e = new Error('图片内容异常（响应过短）');
+    e.status = 0;
+    e.transient = true;              // 多半是错误页/被截断，重试一次再看
+    throw e;
+  }
+  if (!looksImage) {
     const e = new Error('图片内容异常');
     e.status = 0;
     throw e;
