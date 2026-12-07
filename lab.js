@@ -249,6 +249,9 @@ export default async function (ctx) {
 
           const res = await search(ctx, c, page, pool.plan, badSet, historySet);
           shiftedBlock = null;              // 这一块已经真的查过，不用还
+          // 注意：不要因为「全局预算见底」就提前结束翻页 —— 实测热度档唯一图会从
+          // 690 掉到 330（顺序翻页本来就要好几页）。超额请求由 call() 里的 req.n 上限挡掉，
+          // 代价只是多几次空转，不会多打请求。
           pages++;
           searches++;
           if (!isRandomLike(cfg)) pool.page = page >= pageCapFor(c) ? 1 : page + 1;
@@ -316,7 +319,8 @@ export default async function (ctx) {
       // 只有在「源站这一块本来就没什么图」时才放弃切块。
       // rawGot = 源站回的总条数（不是过滤后的未看过数）；再加迟滞：
       // 连续 2 次薄才关、连续 2 次厚才开，避免块与块之间来回抖
-      const thin = rawGot < Math.min(12, cfg.bagSize);
+      // 只有「一条都没取回来且是被截断的」才不算薄（避免把没预算误判成没素材）
+      const thin = !(truncated(cfg) && rawGot === 0) && rawGot < Math.min(12, cfg.bagSize);
       bag.thin = thin ? (bag.thin || 0) + 1 : 0;
       bag.thick = thin ? 0 : (bag.thick || 0) + 1;
       if (bag.thin >= 2) bag.noMonth = true;
@@ -908,13 +912,17 @@ function buildAttempts(cfg, plan) {
 async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   const hosts = hostOrder || hostsFor(cfg);
   const pg = Math.max(1, page | 0);
-  let budget = SEARCH_BUDGET;      // 单次搜索请求上限，防止放宽链把小组件拖超时
+  // 单次 search() 的上限 = 一条完整放宽链的档位数。
+  // 不能按「全局剩余」来算：热度是顺序翻页，一次补袋要翻好几页，
+  // 平摊之后后面的页直接没预算了（实测唯一图从 690 掉到 315）。
+  // 全局上限由 cfg.req 在 call() 里兜（每次渲染最多 MAX_REQ_PER_RENDER 个请求）。
+  let budget = SEARCH_BUDGET;
   let lastErr = null;
   let rateLimited = false;
   const okHosts = [];
 
   const stalePool = [];        // 这一档有图、但全被防重复窗口挡住了 → 当作「库尽」，往下放宽
-  let maxRaw = 0;              // 本轮各页里「源站回了多少条」的最大值（过滤前）
+  let maxRaw = 0;              // 本次 search() 内、各档里「源站回了多少条」的最大值（过滤前）
 
   const call = async (c, useTags, hostList) => {
     // tf = 这次查询是否把用户标签丢了（没有标签时不算丢）
@@ -963,7 +971,9 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
     if (r.items.length) {
       return {
         items: r.items, fresh: r.fresh, host: r.host, ok: true,
-        raw: r.raw,                     // 必须带回去：没有它 rawGot 恒为 0，块会被判成「薄」
+        // 取本次 search 内跨档的最大值：第一档回 100 条全看过、第二档只回 3 条新鲜图时，
+        // 块其实很厚，用当档的 3 条会低估
+        raw: Math.max(r.raw || 0, maxRaw),
         meta: r.meta,
         plan: sameMeta(r.meta, strictMeta(cfg)) ? null : r.meta
       };
@@ -1297,8 +1307,11 @@ async function download(ctx, url, cfg, referer) {
     throw e;
   }
   if (!looksImage) {
+    // 内容不是图片（风控页/报错页/少见格式）——和「响应过短」一样按暂时性处理：
+    // 重试一次不行就只在本轮排除，不写 7 天黑名单
     const e = new Error('图片内容异常');
     e.status = 0;
+    e.transient = true;
     throw e;
   }
   if (bytes.byteLength / 1024 > HARD_LIMIT_KB) {
