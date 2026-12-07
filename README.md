@@ -109,6 +109,14 @@ https://raw.githubusercontent.com/a13609y/yandere-widget-lab/main/lab.yaml
 - 预补货查空时也会把 `shift` 掉的时间块写盘；
 - 「预算/时间被截断」与「真的有货没看过」区分开，避免把截断误记成库尽（显式记 `sawStale`）。
 
+**第五轮补丁（review #5）**
+- `rawGot` 改成统计「源站返回的过滤后总条数」（原来用的是 `fresh`，即没看过的那几条，块里 95/100 都看过时才算 5 条 → 误关月切块）；`noMonth` 加迟滞，连续 2 次薄才关、连续 2 次厚才开；
+- 筛选指纹补齐容忍度、时段、排序；
+- 回放保住角标要用的 `meta`（时段天数 / 标签是否被丢 / 是否退回粗分档），DEBUG 不再每张都误报「⚠时段」；
+- `shown.z` 按 KB 向上取整；下载遇到非 transient 错误时重置「已免费重试过」标志；
+- 预补货校验 `pool.sig`，换配置后不沿用旧 plan；
+- 删掉没人读的 `ratingLabel`。
+
 **死代码清理**：`RATING_TAG` / `RATING_ALLOWED` / `isStrictMeta` / `bandOf`+`BAND` / `srcTurn` / `blockLabel` / `lastBlock` / `K.debug`（只写不读）、以及 `minScore` 恒为 0 带出来的整套评分阶梯（`scoreLadder`、`score:>` 标签、评分放宽角标）。
 
 ## 画幅判定
