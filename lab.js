@@ -390,8 +390,10 @@ export default async function (ctx) {
         retriedSame = false;
         if (++transientHits >= 3) break;
       } else if (e && e.status === 413) {
-        // 体积超过上限：只是这张图不合适，不是坏图 —— 只在本轮排除，不记 7 天黑名单
+        // 体积超过上限：图的体积不会自己变小，所以也持久跳过。
+        // 只加本轮 badSet 的话，下一轮还会把它完整下一遍再丢（白烧一次下载机会）。
         badSet.add(String(candidate.uid));
+        markBad(ctx, candidate.uid);
         retriedSame = false;
       } else {
         badSet.add(String(candidate.uid));
@@ -866,7 +868,10 @@ function variantCfg(cfg, meta) {
   return c;
 }
 
-// 依次尝试的档位序列（上次档位 → 严格 → 去标签 → 粗分档 → 时段阶梯）
+// 依次尝试的档位序列：
+//   上次成功的档位（月切块时只放宽画幅/标签，不改日期）
+//   → 严格 → 去标签（仅设了标签时）→ 粗分档（仅开了自定义容忍时）
+//   → 时段阶梯 3 档 + 时段不限兜底（仅当有时段过滤、且没走月切块时才会加这几档）
 function buildAttempts(cfg, plan) {
   const strict = strictMeta(cfg);
   const withTags = cfg.tags.length > 0;
@@ -947,7 +952,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   for (let i = 0; i < attempts.length; i++) {
     if (budget <= 0 || rateLimited || pastDeadline(cfg)) break;
     const a = attempts[i];
-    // 前两次（上次档位 / 严格）两个源都试；之后只在连通的那个源上放宽
+    // 前两档正常试，之后按「已确认连通的主机」继续降档（现在只有 Konachan 单源，两者等价）
     const hostList = i <= 1 ? hosts : reachable();
     const r = await call(a.cfg, a.useTags, hostList);
     if (r.items.length) {
