@@ -52,7 +52,6 @@ const K = {
   pool: 'lab_yd_pool_',      // + ratioKey
   history: 'lab_yd_history',
   lastShow: 'lab_yd_lastshow_',  // + family
-  debug: 'lab_yd_debug',
   bad: 'lab_yd_bad',
   lastPrefetch: 'lab_yd_lastprefetch_',      // + ratioLabel｜上次机会式预补货的时间（10 分钟内不重复补）
   shown: 'lab_yd_shown'      // 最近展示过的图的元数据（回放用）
@@ -115,29 +114,9 @@ const DEFAULT_RATIO = {
   systemExtraLarge: '横图'
 };
 
-// Konachan 的 rating 只有三个值：
-//   s = safe（全年龄）、q = questionable（擦边）、e = explicit（工口）
-// 选项按「要哪几种」来给，不是递进关系：
-const RATING_TAG = {
-  '仅全年龄': 'rating:s',                    // 只要 s
-  '仅擦边': 'rating:q',                      // 只要 q
-  '仅工口': 'rating:e',                      // 只要 e
-  '全年龄 + 擦边': '-rating:e',               // s + q（默认）
-  '全部（含工口）': '',                        // 不筛，s + q + e
-  // 兼容旧值
-  '全年龄 + 擦边 + 工口': '',
-  '含擦边': '-rating:e',
-  '全部（含 R18）': '',
-  '全部': ''                    // 旧值「全部」= 以前的不筛，保守起见改成 s+q？这里保持不筛
-};
-
-const RATING_ALLOWED = {
-  '仅全年龄': ['s'],
-  '仅擦边': ['q'],
-  '仅工口': ['e'],
-  '全年龄 + 擦边': ['s', 'q'],
-  '全部（含工口）': ['s', 'q', 'e']
-};
+// Konachan 的 rating 只有三个值：s = safe / q = questionable / e = explicit；
+// 用 SHOW_S / SHOW_Q / SHOW_E 三个开关选，ratingTagFor() 再把它们拼成服务端标签。
+// （原来这里的「单选」映射表 RATING_TAG / RATING_ALLOWED 已无调用方，删掉）
 
 // 排除用的敏感标签。-tag 反选只对 rating: 这类元标签生效，
 // 所以只能抓回来后在本地按标签精确匹配剔除
@@ -179,10 +158,7 @@ export default async function (ctx) {
     if (cfg.cooldownMin > 0) {
       const pfKey = K.lastPrefetch + cfg.ratioLabel;
       const lastPf = Number(ctx.storage.get(pfKey) || 0) || 0;
-      if (now - lastPf > 10 * 60000) {
-        ctx.storage.set(pfKey, String(now));
-        await prefetchBag(ctx, cfg, sig);
-      }
+      if (now - lastPf > 10 * 60000) await prefetchBag(ctx, cfg, sig);
     }
     const uiSig = uiSignature(cfg);
     if (cached.uiSig !== uiSig) {
@@ -209,7 +185,7 @@ export default async function (ctx) {
   // 一次只向源站要「一页清单」（100 条元数据，不下载图片），本地洗牌后逐张发；
   // 一袋之内绝不重复，袋与袋之间用「允许回放比例」控制重叠。
   let bag = readJSON(ctx, bagKey(cfg)) || {};
-  if (bag.sig !== sig || !Array.isArray(bag.items)) bag = { sig, items: [], srcTurn: bag.srcTurn || 0 };
+  if (bag.sig !== sig || !Array.isArray(bag.items)) bag = { sig, items: [] };
   const shown = readJSON(ctx, K.shown) || {};
 
   let candidate = null;
@@ -242,7 +218,7 @@ export default async function (ctx) {
       let pages = 0;
       let shiftedBlock = null;     // 本轮已经 shift 出去的时间块（出错要还回去）
       let searchFailed = false;
-      const maxPages = cfg.lightRetry ? 1 : 6;
+      const maxPages = bag.exhaustedAt ? 1 : 6;   // 库尽后的重搜只取 1 页（原来读的是局部 cfg.lightRetry，恒为 6）
       while (pages < maxPages && acc.length < cfg.bagSize && searches < 6) {
         try {
           let c = cfg;
@@ -254,8 +230,7 @@ export default async function (ctx) {
               rg = clipRange(cfg, blk);
             }
             if (rg) {
-              c = Object.assign({}, cfg, { dateFilter: 'date:' + rg.from + '..' + rg.to, monthLock: true, blockLabel: blk.label });
-              bag.lastBlock = blk.label;
+              c = Object.assign({}, cfg, { dateFilter: 'date:' + rg.from + '..' + rg.to, monthLock: true });
               shiftedBlock = blk;
             }
           }
@@ -294,10 +269,11 @@ export default async function (ctx) {
       }
       // 联网失败：这跟「素材太薄」不是一回事，直接收工去走回放，
       // 绝不能顺手把 noMonth 打开（否则断网几次之后切块就永久关了）
-      if (searchFailed) {
+      if (searchFailed && !acc.length) {
         writeJSON(ctx, bagKey(cfg), bag);
         break;
       }
+      // 失败但手上已经取到几张 → 继续装袋，别浪费已经花掉的请求
       // 这一块没货（比如块内的图全看过了）→ 先换一块试试，别马上关掉切块
       // （以前直接置 noMonth=true，会永久放弃按月切块，时间分布就散了）
       if (!acc.length && !searchFailed && cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
@@ -340,7 +316,7 @@ export default async function (ctx) {
     if (it) {
       candidate = it;
       recycled = true;
-      if (!exhaustCd) bag.exhaustedAt = now;       // 6 小时内不再白跑请求
+      if (!exhaustCd && !lastError) bag.exhaustedAt = now;   // 只有「真查过了没货」才算库尽，断网不算
       writeJSON(ctx, bagKey(cfg), bag);
     }
   } else if (!recycled) {
@@ -399,7 +375,7 @@ export default async function (ctx) {
     return buildError(lastError || '图片下载失败', cfg, new Date(now + Math.min(wait, 15) * 60000).toISOString());
   }
 
-  const meta = candidate.meta || { sc: 0, pd: 0, rl: 0, tf: 0 };
+  const meta = candidate.meta || { pd: 0, rl: 0, tf: 0 };
   const entry = {
     id: candidate.id,
     uid: candidate.uid,
@@ -416,8 +392,6 @@ export default async function (ctx) {
     // 角标按「这张图实际是按什么档位抓来的」算，存进池子也带着，换刷新不会丢
     tagFallback: !!meta.tf,
     periodRelaxed: (meta.pd || 0) !== strictMeta(cfg).pd,
-    scoreRelaxed: cfg.minScore > 0 && (candidate.score || 0) < cfg.minScore,
-    scoreCfg: cfg.minScore,
     ratioRelaxed: !!meta.rl,
     recycled,                     // true = 库尽，这张是看过的图轮换出来的
     searches,
@@ -439,6 +413,8 @@ export default async function (ctx) {
   shown[String(candidate.uid)] = {
     s: candidate.sample, w: candidate.sampleW, h: candidate.sampleH, m: shortSideOf(candidate),
     i: candidate.id, r: candidate.rating, l: cfg.ratioLabel, f: filterSig(cfg),
+    // 回放出来的条目要保住「当初是放宽档」的标记，否则每轮换一次就退化成严格档、然后卡死
+    x: (meta.rl || candidate.x) ? 1 : 0,
     d: candidate.site === 'konachanR18' ? 1 : 0
   };
   // 与 history 保持同一窗口：否则最老的几百条在 history 里却没有元数据，
@@ -447,11 +423,6 @@ export default async function (ctx) {
   history.forEach(id => { const k = String(id); if (shown[k]) keepShown[k] = shown[k]; });
   writeJSON(ctx, K.shown, keepShown);
   ctx.storage.set(K.lastShow + family, String(now));
-  writeJSON(ctx, K.debug, {
-    at: now, id: candidate.id, site: candidate.site, ar: entry.ar, dim: entry.dim,
-    sizeKb: entry.sizeKb, rating: candidate.rating, tags: cfg.tagsJoined,
-    meta, searches, cacheOk
-  });
 
   return buildWidget(entry, family, cfg, nextIso(cfg.cooldownMin > 0 ? cfg.cooldownMin : 15));
 }
@@ -594,7 +565,6 @@ function readConfig(env, family) {
     // 防止「标签无结果→退回随机」时把没勾的等级漏进来
     ratingAllowed: allowed,
     minW: int('MIN_W', 1024, 200, 4000),
-    minScore: 0,        // v6.0 起不提供最低评分选项：实测高分档候选集太小，只会原地轮换
     cooldownMin: int('COOLDOWN', 30, 0, 24 * 60),
     maxHistory: 1200,  // 记忆窗口：Konachan 单块（3 个自然月）约 1200 张，够覆盖一整块
     showInfo: bool('SHOW_INFO', false),   // 默认不显示，想看再手动打开
@@ -721,12 +691,9 @@ function recycleFromHistory(history, shown, badSet, cached, cfg) {
     // history 是全尺寸共用、换标签也不会清空，所以回放前必须确认这张是
     // 「按当前这套筛选条件」收进来的：否则冷门标签库尽后会轮换出跟 TAGS
     // 毫不相干的图，还会绕过排除项和最小短边。
-    if (it.f !== undefined) {
-      if (it.f !== curFilter) continue;
-    } else if (!fitsCfg(it, cfg)) {
-      continue;                            // 旧格式没有指纹，只能尽量复检
-    }
+    if (it.f !== undefined && it.f !== curFilter) continue;
     if (it.rl !== undefined && it.rl !== cfg.ratioLabel) continue;
+    if (!fitsCfg(it, cfg, !!it.x)) continue;   // 画幅容忍度 / 最小短边 / 体积都再复检一次
     if (it.rating && cfg.ratingAllowed.indexOf(it.rating) < 0) continue;
     return it;
   }
@@ -755,7 +722,8 @@ function expandShown(uid, raw) {
     rating: raw.r || raw.rating || '',
     rl: raw.l !== undefined ? raw.l : raw.rl,
     f: raw.f,
-    meta: { sc: 0, pd: 0, rl: 0, tf: 0 }
+    x: raw.x,
+    meta: { pd: 0, rl: 0, tf: 0 }
   };
 }
 
@@ -768,11 +736,15 @@ function shortSideOf(it) {
   return Math.min(it.sampleW || 0, it.sampleH || 0);
 }
 
-function fitsCfg(it, cfg) {
+function fitsCfg(it, cfg, ratioLoose) {
   if (it.rating && cfg.ratingAllowed.indexOf(it.rating) < 0) return false;
   if (cfg.ratioMode === 'band') {
     const ar = it.sampleW && it.sampleH ? it.sampleW / it.sampleH : 0;
-    if (ar && (ar < cfg.bandLo || ar > cfg.bandHi)) return false;
+    // ratioLoose = 这张图当初是按「画幅退回粗分档」抓到的：它的比例本来就落在严格 band 之外，
+    // 回放时要按粗分档判，否则永远过不了、库尽后就卡死
+    const b = ratioLoose ? BAND_LOOSE[cfg.ratioLabel] : null;
+    const lo = b ? b[0] : cfg.bandLo, hi = b ? b[1] : cfg.bandHi;
+    if (ar && (ar < lo || ar > hi)) return false;
   }
   const shortSide = shortSideOf(it);
   if (shortSide && shortSide < cfg.minW) return false;
@@ -796,9 +768,6 @@ function buildTagString(cfg, useTags) {
   const parts = ['order:' + orderName];   // 必须第一个，否则排序失效
   if (useTags && cfg.tags.length) parts.push(...cfg.tags);
   if (cfg.ratingTag) parts.push(cfg.ratingTag);
-  // 评分也交给服务端：本地「先随机抽 100 张再筛掉低分」等于白抽一大半，
-  // 服务端 score:>N-1 能让随机抽样直接发生在高分池里（yande / Konachan 实测都支持）
-  if (cfg.minScore > 0) parts.push('score:>' + (cfg.minScore - 1));
   if (cfg.dateFilter) parts.push(cfg.dateFilter);
   return parts.join(' ');
 }
@@ -809,23 +778,17 @@ function effPeriod(cfg) {
 
 // 严格档位 = 用户设置的原始条件
 function strictMeta(cfg) {
-  return { sc: cfg.minScore || 0, pd: effPeriod(cfg), rl: 0, tf: 0 };
+  return { pd: effPeriod(cfg), rl: 0, tf: 0 };
 }
 
 function sameMeta(a, b) {
   if (!a || !b) return false;
-  return (a.sc || 0) === (b.sc || 0) && (a.pd || 0) === (b.pd || 0) && (a.rl ? 1 : 0) === (b.rl ? 1 : 0) && (a.tf ? 1 : 0) === (b.tf ? 1 : 0);
-}
-
-// 这批图是否符合「严格档位」。老池子里的项没有 meta，一律按严格处理（sig 变了会清池）
-function isStrictMeta(meta, cfg) {
-  if (!meta) return true;
-  return sameMeta(meta, strictMeta(cfg));
+  return (a.pd || 0) === (b.pd || 0) && (a.rl ? 1 : 0) === (b.rl ? 1 : 0) && (a.tf ? 1 : 0) === (b.tf ? 1 : 0);
 }
 
 // 把档位还原成一次查询配置
 function variantCfg(cfg, meta) {
-  const c = Object.assign({}, cfg, { minScore: Math.max(0, meta.sc || 0) });
+  const c = Object.assign({}, cfg);
   const pd = meta.pd || 0;
   if (pd !== effPeriod(cfg)) {
     c.periodDays = pd;
@@ -837,17 +800,6 @@ function variantCfg(cfg, meta) {
     c.bandHi = BAND_LOOSE[cfg.ratioLabel] ? BAND_LOOSE[cfg.ratioLabel][1] : 99;
   }
   return c;
-}
-
-// 评分阶梯：卡太死时逐级降（200 → 150 → 100 → 50），而不是一步砍到 0
-function scoreLadder(minScore) {
-  if (!(minScore > 0)) return [];
-  const out = [];
-  [minScore, 200, 150, 100, 50].forEach(v => {
-    if (v > minScore) return;
-    if (!out.length || v < out[out.length - 1]) out.push(v);
-  });
-  return out;
 }
 
 // 依次尝试的档位序列（严格 → 去标签 → 粗分档 → 评分阶梯 → 时段阶梯 → 全放开）
@@ -864,11 +816,6 @@ function buildAttempts(cfg, plan) {
   if (cfg.tags.length) list.push({ cfg, useTags: false, meta: Object.assign({}, strict, { tf: 1 }) });
   if (cfg.customOn) list.push({ cfg: variantCfg(cfg, Object.assign({}, strict, { rl: 1 })), useTags: withTags, meta: Object.assign({}, strict, { rl: 1 }) });
 
-  // 评分阶梯：保住时段
-  scoreLadder(cfg.minScore).slice(1).forEach(sc => {
-    list.push({ cfg: Object.assign({}, cfg, { minScore: sc }), useTags: withTags, meta: Object.assign({}, strict, { sc, tf: withTags ? 0 : 0 }) });
-  });
-
   // 时段阶梯：保住评分
   if (cfg.dateFilter && !cfg.monthLock) {
     const days = PERIOD_LADDER.filter(d => d > (cfg.periodDays || 0));
@@ -881,14 +828,6 @@ function buildAttempts(cfg, plan) {
     list.push({
       cfg: Object.assign({}, cfg, { dateFilter: dateFilterFor(0, cfg.matureAt), periodDays: 0 }),
       useTags: withTags, meta: Object.assign({}, strict, { pd: 0 })
-    });
-  }
-
-  // 最后兜底：评分不要了、时段不限
-  if (cfg.minScore > 0) {
-    list.push({
-      cfg: Object.assign({}, cfg, { minScore: 0, dateFilter: '' }),
-      useTags: withTags, meta: { sc: 0, pd: 0, rl: 0, tf: 0 }
     });
   }
   return list;
@@ -907,7 +846,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   const call = async (c, useTags, hostList) => {
     // tf = 这次查询是否把用户标签丢了（没有标签时不算丢）
     const tfDropped = (cfg.tags.length > 0 && !useTags) ? 1 : 0;
-    const sent = { sc: c.minScore || 0, pd: c.dateFilter ? (c.periodDays || 0) : 0, rl: c.customOn ? 0 : (cfg.customOn ? 1 : 0), tf: tfDropped };
+    const sent = { pd: c.dateFilter ? (c.periodDays || 0) : 0, rl: c.customOn ? 0 : (cfg.customOn ? 1 : 0), tf: tfDropped };
     for (let i = 0; i < hostList.length; i++) {
       const remain = remainingMs(c);
       if (budget <= 0 || remain <= 1500) return { items: [] };
@@ -980,7 +919,7 @@ async function fetchJson(ctx, url, cfg) {
 }
 
 function normalize(list, host, meta) {
-  const m = meta || { sc: 0, pd: 0, rl: 0, tf: 0 };
+  const m = meta || { pd: 0, rl: 0, tf: 0 };
   return list.map(p => {
     const sample = p.sample_url || '';
     const sampleW = Number(p.sample_width) || Number(p.width) || 0;
@@ -1010,7 +949,7 @@ function normalize(list, host, meta) {
       // 跨站去重键：同一张画在两站 md5 相同，用它当历史/坏图的 key
       uid: (p.md5 ? 'm' + p.md5 : 'i' + host + '_' + p.id),
       tags: p.tags || '',
-      meta: m            // 这批图是按哪个档位抓来的（sc=评分下限 / pd=时段天数 / rl=画幅退回粗分档 / tf=丢了标签）
+      meta: m            // 这批图是按哪个档位抓来的（pd=时段天数 / rl=画幅退回粗分档 / tf=丢了标签）
     };
   }).filter(it => it.id && it.sample);
 }
@@ -1018,15 +957,6 @@ function normalize(list, host, meta) {
 // 画幅按 sample 的实际宽高判断。
 // 方图放宽到 0.75~1.35：小组件是 cover 填充，轻微裁切看不出来，
 // 但可选素材能多一大截（4:3、5:4、4:5 这些都算方）
-const BAND = { landscape: 1.35, squareLow: 0.75 };
-
-function bandOf(it) {
-  const ar = it.sampleW && it.sampleH ? it.sampleW / it.sampleH : 0;
-  if (!ar) return '';
-  if (ar >= BAND.landscape) return '横图';
-  if (ar >= BAND.squareLow) return '方图';
-  return '竖图';
-}
 
 // 按 `_` 分段匹配：排除词作为「完整的一段」出现才算命中
 //   nipples        → nipples / erect_nipples / puffy_nipples  ✅
@@ -1062,7 +992,6 @@ function passesFilter(it, cfg) {
   const shortSide = shortSideOf(it);                     // 按原图短边算，sample 一律 1500 长边
   if (shortSide && shortSide < cfg.minW) return false;
   if (it.sampleSize && it.sampleSize / 1024 > HARD_LIMIT_KB) return false;
-  if (cfg.minScore > 0 && (it.score || 0) < cfg.minScore) return false;   // 最低评分
   if (cfg.matureAt && it.created && it.created * 1000 > cfg.matureAt) return false;   // 成熟期兜底
 
   return true;
@@ -1119,6 +1048,9 @@ async function prefetchBag(ctx, cfg, sig) {
     const size = cfg.bagSize || 50;
     // 只在袋子空了才补（不是「少于一半」）：把离线成本压到最少次数
     if (Array.isArray(bag.items) && bag.items.length > 0) return;
+    // 「热度」是顺序翻页，补货必须维护一个页游标；这里没有可靠游标（bag.page 从没人写），
+    // 会永远只补第 2 页 → 直接跳过预补货，交给主流程按 pool.page 正常翻。
+    if (!isRandomLike(cfg)) return;
 
     const badSet = new Set(Object.keys(readBad(ctx)));
     const historySet = new Set((readJSON(ctx, K.history) || []).map(String));
@@ -1127,36 +1059,39 @@ async function prefetchBag(ctx, cfg, sig) {
     if (cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
       const blocks = (Array.isArray(bag.blocks) && bag.blocks.length) ? bag.blocks : shuffleArr(blockKeys(cfg.periodDays));
       while (blocks.length && !clipRange(cfg, blocks[0])) blocks.shift();   // 跳过被成熟期吃掉的块
-      const blk = blocks[0];
+      const blk = blocks.shift();            // 真正用掉这一块（以前只读 blocks[0]，永远补同一块）
       const rg = blk ? clipRange(cfg, blk) : null;
       if (rg) {
         c = Object.assign({}, c, { dateFilter: 'date:' + rg.from + '..' + rg.to, monthLock: true });
         bag.blocks = blocks;
-        bag.lastBlock = blk.label;
       } else {
-        bag.blocks = [];
+        bag.blocks = blocks;
       }
     }
     // 随机/权重：order:random 本身每次都不重样，固定首页即可（与主流程一致）
-    const page = isRandomLike(cfg) ? 1 : Math.max(1, pool_page(bag, pageCapFor(c)));
+    const page = 1;
+    // plan 跟主流程共用 pool.plan（以前各读各的，放宽档位不共享）
+    const poolKey = K.pool + cfg.ratioLabel;
+    const pool = readJSON(ctx, poolKey) || {};
 
-    const res = await search(ctx, c, page, bag.plan, badSet, historySet, null);
+    // 真正要发请求了才记时间戳：早写的话，上面任何一个 early return 都会白烧 10 分钟窗口
+    ctx.storage.set(K.lastPrefetch + cfg.ratioLabel, String(Date.now()));
+
+    const res = await search(ctx, c, page, pool.plan, badSet, historySet, null);
     if (!res.ok || !res.items.length) return;
     const add = dedupeVariants(res.items, cfg.variantDedupe, cfg.artistCap);
     const have = new Set((bag.items || []).map(it => String(it.uid)));
     const seen = new Set((readJSON(ctx, K.history) || []).map(String));
     const merged = (bag.items || []).concat(add.filter(it => !have.has(String(it.uid)) && !seen.has(String(it.uid))));
     bag.items = (cfg.weighted ? weightedShuffle(merged, cfg.weightK) : shuffleArr(merged)).slice(0, size);
-    bag.plan = res.plan || bag.plan || null;
     bag.sig = sig;
     writeJSON(ctx, bagKey(cfg), bag);
+    if (res.plan !== undefined) {
+      pool.plan = res.plan || null;
+      pool.sig = sig;
+      writeJSON(ctx, poolKey, pool);
+    }
   } catch (e) { /* 预补货失败不影响本次渲染 */ }
-}
-
-function pool_page(bag, cap) {
-  const n = Number((bag && bag.page) || 1) || 1;
-  const c = cap || 10;
-  return n >= c ? 1 : n + 1;
 }
 
 // 同一个画师常一次上传一整套（草稿/差分/裁切），md5 不同但看起来一样。
@@ -1219,11 +1154,20 @@ async function download(ctx, url, cfg, referer) {
   const safeUrl = String(url || '').trim()
     .replace(/ /g, '%20')
     .replace(/[^\x21-\x7e]+/g, m => encodeURIComponent(m));
+  // 按剩余预算裁超时；剩余不足 1.5 秒就别再起请求了（原来用 max(4000, …) 兜底，
+  // 剩余预算很少时反而会把总截止时间往后拖）
+  const left = remainingMs(cfg) - 500;
+  if (left < 1500) {
+    const e = new Error('图片下载超时');
+    e.status = 0;
+    e.transient = true;
+    throw e;
+  }
   let resp;
   try {
     resp = await ctx.http.get(safeUrl, {
       headers: { 'Referer': referer || 'https://konachan.com/', 'User-Agent': IMG_UA },
-      timeout: Math.max(4000, Math.min(cfg.dlTimeoutMs || IMG_TIMEOUT_MS, remainingMs(cfg) - 500))
+      timeout: Math.min(cfg.dlTimeoutMs || IMG_TIMEOUT_MS, left)
     });
   } catch (e) {
     const err = new Error('图片下载超时');
@@ -1308,7 +1252,7 @@ function buildWidget(entry, family, cfg, refreshAfter) {
         + ` ${cfg.sortLabel}${cfg.dateFilter ? '/' + cfg.periodLabel : ''}`
         + (entry.recycled ? ' 库尽轮换' : '')
         + (entry.cacheFailed ? ' 缓存写入失败' : '')
-        + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.scoreRelaxed ? ' ⚠评分' + entry.score + '<' + entry.scoreCfg : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
+        + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
         + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''} ${entry.searches}搜`,
       font: { size: 'caption2' },
       textColor: 'rgba(255,255,255,0.55)',
