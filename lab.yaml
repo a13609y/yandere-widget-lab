@@ -16,13 +16,13 @@ env_schema:
   # ── 分级（s / q / e 三个独立开关，至少留一个）──
   SHOW_S:
     name: 分级 · 全年龄（s）
-    description: "三个开关自由组合；全关掉会自动按「仅全年龄」处理，不会筛空"
+    description: "三个开关自由组合；全关掉会自动按「仅全年龄」处理，不会筛空。未设置 = 开"
     options: ["true", "false"]
     default_value: "true"
 
   SHOW_Q:
     name: 分级 · 擦边（q）
-    description: "打开后 Konachan 会自动切到 konachan.com（.net 镜像没有 q 级内容）"
+    description: "打开后 Konachan 会自动切到 konachan.com（.net 镜像没有 q 级内容）。未设置 = 开"
     options: ["true", "false"]
     default_value: "true"
 
@@ -55,7 +55,7 @@ env_schema:
   # ── 画幅 ──
   RATIO_CUSTOM:
     name: 画幅 · 自定义容忍
-    description: "关 = 粗分档（≥1.35 横 / 0.75~1.35 方 / <0.75 竖）；开 = 按理想比例 ±容忍百分比（横 1.78 / 方 1.33 / 竖 0.71），默认开。画幅选「不限」时此项不生效"
+    description: "关 = 粗分档（≥1.35 横 / 0.75~1.35 方 / <0.75 竖）；开 = 按理想比例 ±容忍百分比（横 1.78 / 方 1.33 / 竖 0.71）。未设置 = 开；画幅选「不限」时此项不生效"
     options: ["true", "false"]
     default_value: "true"
 
@@ -110,7 +110,7 @@ env_schema:
 
   EX_WHITE:
     name: 过滤 · 白底/透明底
-    description: "整词匹配 white、transparent、transparent_background（不会误伤 white_hair）。默认开：白底和透明底在桌面组件上都很难看"
+    description: "整词匹配 white、transparent、transparent_background（不会误伤 white_hair）。未设置 = 开：白底和透明底在桌面组件上都很难看"
     options: ["true", "false"]
     default_value: "true"
 
@@ -122,7 +122,7 @@ env_schema:
   # ── 显示（其余）──
   SHOW_INFO:
     name: 显示 · 分辨率
-    description: "左下角显示 分辨率 + 收藏数，默认关；想看再手动打开"
+    description: "左下角显示 分辨率 + 投票分，默认关；想看再手动打开"
     options: ["true", "false"]
     default_value: "false"
 
@@ -135,11 +135,10 @@ env_schema:
 
 scriptings:
   - generic:
-      name: YandereWidget
+      name: KonachanWidgetLab
       script_url: https://raw.githubusercontent.com/a13609y/yandere-widget-lab/main/lab.js
       timeout: 60
 
 widgets:
-  - name: 动漫图
-    script_name: YandereWidget
-    env: {}
+  - name: 动漫图（实验版）
+    script_name: KonachanWidgetLab
