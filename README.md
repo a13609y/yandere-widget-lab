@@ -109,6 +109,10 @@ https://raw.githubusercontent.com/a13609y/yandere-widget-lab/main/lab.yaml
 - 预补货查空时也会把 `shift` 掉的时间块写盘；
 - 「预算/时间被截断」与「真的有货没看过」区分开，避免把截断误记成库尽（显式记 `sawStale`）。
 
+**第七轮补丁（review #7）**
+- 超体积（413）改成持久跳过：图的体积不会变小，只记本轮的话下一轮会把它完整下一遍再丢；
+- 两处过期注释修正（`buildAttempts` 的档位顺序含「时段不限」兜底及其启用条件、`search` 里「两个源都试」）。
+
 **第六轮补丁（review #6）**
 - 旧格式 `shown` 加回退（`minSide`/`sampleSize`/`created` 读旧字段）；且原图短边未知时不再拿 sample 短边顶替（sample 长边恒 1500，横图短边约 900，会被 MIN_W 全筛掉）—— 旧条目现在按粗分档放行，不会整批作废；
 - 预补货时间戳挪到「搜索成功后」才写（失败也写等于白烧 10 分钟窗口）；
