@@ -102,6 +102,13 @@ https://raw.githubusercontent.com/a13609y/yandere-widget-lab/main/lab.yaml
 - 断网不再写入「6 小时库尽锁」（只有真查过、确实没货才记库尽）；
 - 回放除了比筛选指纹，还要跑一遍 `fitsCfg`（画幅容忍度 / 最小短边 / 体积）。被放宽档收进来的图会记住这个标记，按粗分档复检 —— 否则窄容忍度下库尽后会直接卡死在同一张。
 
+**第四轮补丁（review #4）**
+- 库尽后的「轻量重搜」现在只跑一轮（`if (bag.exhaustedAt && !candidate) break`）—— 以前外层循环会重复进入，一次刷新连发 4 个请求；
+- 加了单次渲染的请求硬上限 `MAX_REQ_PER_RENDER = 8`，首次发现库尽时 24 个请求降到 8 个；
+- 下载预算耗尽单独标记 `e.budget`，不再被当成「这张图坏了」而白 shift 掉袋里没试过的图；
+- 预补货查空时也会把 `shift` 掉的时间块写盘；
+- 「预算/时间被截断」与「真的有货没看过」区分开，避免把截断误记成库尽（显式记 `sawStale`）。
+
 **死代码清理**：`RATING_TAG` / `RATING_ALLOWED` / `isStrictMeta` / `bandOf`+`BAND` / `srcTurn` / `blockLabel` / `lastBlock` / `K.debug`（只写不读）、以及 `minScore` 恒为 0 带出来的整套评分阶梯（`scoreLadder`、`score:>` 标签、评分放宽角标）。
 
 ## 画幅判定
