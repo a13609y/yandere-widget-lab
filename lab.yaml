@@ -64,16 +64,40 @@ env_schema:
     description: "仅在上面开关打开时生效，单位 %，可填 5~50；留空按 10。基准比例按 booru 实际分布取：横 1.78 / 方 1.33（4:3，不是 1:1）/ 竖 0.71。例：10 时横图收 1.60~1.96、方图收 1.20~1.46、竖图收 0.64~0.78"
     default_value: "10"
 
+  RATIO_SMALL:
+    name: 画幅 · 小号覆盖
+    description: "只改小号（systemSmall）的画幅；「跟随」= 用下面的「尺寸适配」"
+    options: ["跟随", "方图", "横图", "竖图", "不限"]
+    default_value: "跟随"
+
+  RATIO_MEDIUM:
+    name: 画幅 · 中号覆盖
+    description: "只改中号（systemMedium）的画幅"
+    options: ["跟随", "方图", "横图", "竖图", "不限"]
+    default_value: "跟随"
+
+  RATIO_LARGE:
+    name: 画幅 · 大号覆盖
+    description: "只改大号（systemLarge）的画幅"
+    options: ["跟随", "方图", "横图", "竖图", "不限"]
+    default_value: "跟随"
+
+  RATIO_XLARGE:
+    name: 画幅 · 超大号覆盖
+    description: "只改超大号（systemExtraLarge）的画幅"
+    options: ["跟随", "方图", "横图", "竖图", "不限"]
+    default_value: "跟随"
+
   RATIO_MODE:
     name: 画幅 · 尺寸适配
-    description: "自动 = 小号方图 / 中号横图 / 大号方图 / 超大号横图（推荐）；也可以四个尺寸统一成方图、横图、竖图或不限。判定按实际宽高比：≥1.35 横、0.75~1.35 方、<0.75 竖"
+    description: "自动 = 小号方图 / 中号横图 / 大号方图 / 超大号横图（推荐）；也可以四个尺寸统一成方图、横图、竖图或不限。上面的「小号/中号/大号/超大号覆盖」不为「跟随」时优先。判定按实际宽高比：≥1.35 横、0.75~1.35 方、<0.75 竖"
     options: ["自动", "方图", "横图", "竖图", "不限"]
     default_value: "自动"
 
   # ── 过滤 ──
   MIN_W:
     name: 过滤 · 最小短边
-    description: "图片短边低于这个值的直接跳过，防止拿到糊图"
+    description: "按**原图**短边判定，低于这个值的直接跳过（sample 图长边一律压到 1500，横图短边只有 844，按 sample 判会把 2/3 的正常图筛掉）"
     options: ["720", "1024", "1280", "1500"]
 
     default_value: "1024"
