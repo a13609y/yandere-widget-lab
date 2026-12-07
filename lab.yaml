@@ -1,5 +1,5 @@
-name: yande.re 动漫图 · 实验版
-description: 【测试版】v8.3-lab：排序把「最新」换成「权重」（随机取样 + 按分数加权 + 跳过最近 14 天），切块粒度改成 3 个连续自然月，防重复窗口加宽到 400
+name: Konachan 动漫图 · 实验版
+description: 【测试版】v8.4-lab：移除 yande.re，只走 Konachan（.net 全年龄 / .com 含 q·e）；修掉「库尽后冻结在同一张」「随机只抽得到一小片池子」两个问题，记忆窗口加宽到 1200
 author: Cuttlefish
 icon: https://raw.githubusercontent.com/a13609y/yandere-widget-lab/main/icon.png
 homepage: https://github.com/a13609y/yandere-widget-lab
@@ -12,11 +12,6 @@ env_schema:
     name: 换图间隔（分钟）
     description: "分钟。填 0 = 每次刷新都实时请求新图（想看新图就手动填 0）；>0 = 间隔内直接显示上次那张，不联网。不填时的默认值是 30"
     default_value: "30"
-
-
-
-
-
 
   # ── 分级（s / q / e 三个独立开关，至少留一个）──
   SHOW_S:
@@ -41,15 +36,8 @@ env_schema:
   # ── 内容 ──
   TAGS:
     name: 内容 · 标签
-    description: "yande.re 只有标签、没有全文搜索；多个标签是「同时满足」，用空格或逗号分隔（blue_sky clouds）。留空 = 随机。中文也行：初音 → hatsune_miku。常见标签：landscape、sky、clouds、hatsune_miku"
+    description: "Konachan 只有标签、没有全文搜索；多个标签是「同时满足」，用空格或逗号分隔（blue_sky clouds）。留空 = 随机。中文也行：初音 → hatsune_miku。常见标签：landscape、sky、clouds、hatsune_miku"
     default_value: ""
-
-  SITE:
-    name: 内容 · 图源
-    description: "自动 = 先查 Konachan（一次给 100 条、素材多），没结果再试 yande.re。Konachan 会按分级自动换域名：只勾「全年龄」走 konachan.net（纯净镜像），勾了「擦边/工口」自动走 konachan.com（实测 .net 完全不返回 q/e）"
-    options: ["自动", "yande.re", "Konachan"]
-
-    default_value: "自动"
 
   SORT:
     name: 内容 · 排序
@@ -92,15 +80,9 @@ env_schema:
 
   EX_NIPPLE:
     name: 过滤 · 露点（nipples）
-    description: "按 _ 分段匹配，erect_nipples / puffy_nipples 也会一起排掉 ｜ 站点：两站都有（`nipples`）；`nipple` 单数仅 yande.re"
+    description: "按 _ 分段匹配，erect_nipples / puffy_nipples 也会一起排掉（Konachan 只有复数 `nipples` 这个标签）"
     options: ["true", "false"]
     default_value: "false"
-
-  EX_PANEL:
-    name: 过滤 · 多格（4koma）
-    description: "只排 4 格漫画 ｜ 站点：仅 yande.re｜默认开：多格图在小组件上基本看不清"
-    options: ["true", "false"]
-    default_value: "true"
 
   EX_WHITE:
     name: 过滤 · 白底/透明底
@@ -122,7 +104,7 @@ env_schema:
 
   DEBUG:
     name: 显示 · 调试角标
-    description: "一行状态：版本/图源/比例/画幅/分级/体积/排序/时段/异常标记"
+    description: "一行状态：版本/图源域名/比例/画幅/分级/体积/排序/时段/异常标记"
     options: ["true", "false"]
 
     default_value: "false"
