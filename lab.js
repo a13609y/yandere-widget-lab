@@ -22,7 +22,7 @@
  * TAGS        标签，多个用空格/逗号分隔（AND 关系）；留空 = 随机
  * RATIO_SMALL / MEDIUM / LARGE / XLARGE
  *             每个尺寸单独的画幅：跟随 / 方图 / 横图 / 竖图 / 不限（「跟随」= 用 RATIO_MODE）
- * MIN_W       sample 最短边下限（像素），低于它直接跳过               默认 1024
+ * MIN_W       原图短边下限（像素），低于它直接跳过                   默认 1024
  * COOLDOWN    换图间隔（分钟），0 = 每次刷新都换                      默认 30
  * SHOW_INFO   显示分辨率/评分                                        默认 false
  * DEBUG       调试角标                                               默认 false
@@ -54,7 +54,7 @@ const K = {
   lastShow: 'lab_yd_lastshow_',  // + family
   debug: 'lab_yd_debug',
   bad: 'lab_yd_bad',
-  lastPrefetch: 'lab_yd_lastprefetch',         // 下不下来的图（id → 时间戳），7 天内不再试
+  lastPrefetch: 'lab_yd_lastprefetch',       // 上次机会式预补货的时间（10 分钟内不重复补）
   shown: 'lab_yd_shown'      // 最近展示过的图的元数据（回放用）
 };
 
@@ -175,7 +175,7 @@ export default async function (ctx) {
   if (cached && cached.dataUri && remaining > 0 && !stale) {
     // 这次渲染本来只返回缓存（5ms），顺手把袋子补好，让真正换图那次快一点。
     // 但别每次缓存命中都做：真联网补一次要 0.5~2 秒，会把「秒回」拖成「等一下」。
-    // 现在 10 分钟内最多补一次，且补货本身被限制成 1 档 1 页、6 秒超时。
+    // 现在 10 分钟内最多补一次，且补货本身被限制成 1 档 1 页、4 秒超时。
     if (cfg.cooldownMin > 0) {
       const lastPf = Number(ctx.storage.get(K.lastPrefetch) || 0) || 0;
       if (now - lastPf > 10 * 60000) {
@@ -418,7 +418,7 @@ export default async function (ctx) {
   writeJSON(ctx, K.history, history);
   // 记住最近展示过的图（只留元数据，不含 base64），供「回放」用
   // 回放只需要「能重新下载的一张图」：sample 地址 + 尺寸 + 分级 + 画幅标签。
-  // 键就是 uid，所以不用再存一遍；1000 条实测约 90KB。
+  // 键就是 uid，所以不用再存一遍；1200 条实测约 127KB。
   shown[String(candidate.uid)] = {
     s: candidate.sample, w: candidate.sampleW, h: candidate.sampleH, m: shortSideOf(candidate),
     i: candidate.id, r: candidate.rating, l: cfg.ratioLabel,
@@ -690,21 +690,27 @@ function recycleFromHistory(history, shown, badSet, cached, cfg) {
 
 // shown 存的是压缩结构 {s,w,h,i,r,l,d}；旧版本存的是完整字段，两种都要能读
 function expandShown(uid, raw) {
-  if (raw.s || raw.sample) {
-    return {
-      uid,
-      id: raw.i || raw.id,
-      site: raw.d ? 'konachanR18' : (raw.site || 'konachanR18'),
-      sample: raw.s || raw.sample,
-      sampleW: raw.w || raw.sampleW || 0,
-      sampleH: raw.h || raw.sampleH || 0,
-      minSide: raw.m || 0,
-      rating: raw.r || raw.rating || '',
-      rl: raw.l !== undefined ? raw.l : raw.rl,
-      meta: { sc: 0, pd: 0, rl: 0, tf: 0 }
-    };
-  }
-  return null;
+  const sample = raw.s || raw.sample;
+  if (!sample) return null;
+  // d=1 → konachan.com（含 q/e），d=0 → konachan.net（纯净镜像）；
+  // 旧格式没有 d，用当初存的 site 判断。以前这里写成「不是 .com 就 .com」，
+  // 回放 .net 的图时 referer 和角标域名都会错。
+  const adult = raw.d !== undefined ? Number(raw.d) === 1 : raw.site === 'konachanR18';
+  const id = raw.i || raw.id || 0;
+  return {
+    uid,
+    id,
+    site: adult ? 'konachanR18' : 'konachan',
+    sample,
+    // 压缩结构不带 page，按 id 拼回原帖（旧格式直接沿用）
+    page: raw.page || (id ? 'https://' + (adult ? 'konachan.com' : 'konachan.net') + '/post/show/' + id : ''),
+    sampleW: raw.w || raw.sampleW || 0,
+    sampleH: raw.h || raw.sampleH || 0,
+    minSide: raw.m || 0,
+    rating: raw.r || raw.rating || '',
+    rl: raw.l !== undefined ? raw.l : raw.rl,
+    meta: { sc: 0, pd: 0, rl: 0, tf: 0 }
+  };
 }
 
 // sample 一律压到长边 1500，横图短边只有 844 左右；
@@ -1070,8 +1076,7 @@ async function prefetchBag(ctx, cfg, sig) {
 
     const badSet = new Set(Object.keys(readBad(ctx)));
     const historySet = new Set((readJSON(ctx, K.history) || []).map(String));
-    // 轻量模式：只走 1 个档位、1 页、6 秒超时，把「顺手补货」限制在 1 个请求以内
-    // 最多 1 档 1 页 4 秒 —— 缓存命中那次渲染最多多花 4 秒，通常就是 5 毫秒
+    // 轻量模式：最多 1 档 1 页 4 秒 —— 缓存命中那次渲染最多多花 4 秒，通常就是 5 毫秒
     let c = Object.assign({}, cfg, { lightRetry: true, metaTimeoutMs: 4000 });
     if (cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
       const blocks = (Array.isArray(bag.blocks) && bag.blocks.length) ? bag.blocks : shuffleArr(blockKeys(cfg.periodDays));
