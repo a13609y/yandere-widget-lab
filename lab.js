@@ -257,7 +257,7 @@ export default async function (ctx) {
           writeJSON(ctx, poolKey, pool);
 
           const got = (res.fresh && res.fresh.length) ? res.fresh : (res.items || []);
-          rawGot += got.length;
+          rawGot += (res.items || []).length;   // 源站这一页回了多少条（不是「没看过」那几条）
           const unseen = got.filter(it => !historySet.has(String(it.uid)) && !badSet.has(String(it.uid)));
           const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
           if (!unseen.length && ((res.stale && res.stale.length) || (got && got.length))) sawStale = true;
@@ -313,10 +313,14 @@ export default async function (ctx) {
       bag.emptyBlocks = 0;
       const uniq = dedupeVariants(acc, cfg.variantDedupe, cfg.artistCap);
       bag.items = (cfg.weighted ? weightedShuffle(uniq, cfg.weightK) : shuffleArr(uniq)).slice(0, cfg.bagSize);
-      // 只有在「源站这一块本来就没什么图」时才放弃切块：
-      // 用 rawGot（源站回的总条数），而不是 acc（过滤/去重后的未看过数）——
-      // 后者在「这一块大部分都看过了」时也会很小，会误关月切块
-      bag.noMonth = rawGot < Math.min(12, cfg.bagSize);
+      // 只有在「源站这一块本来就没什么图」时才放弃切块。
+      // rawGot = 源站回的总条数（不是过滤后的未看过数）；再加迟滞：
+      // 连续 2 次薄才关、连续 2 次厚才开，避免块与块之间来回抖
+      const thin = rawGot < Math.min(12, cfg.bagSize);
+      bag.thin = thin ? (bag.thin || 0) + 1 : 0;
+      bag.thick = thin ? 0 : (bag.thick || 0) + 1;
+      if (bag.thin >= 2) bag.noMonth = true;
+      else if (bag.thick >= 2) bag.noMonth = false;
       writeJSON(ctx, bagKey(cfg), bag);
       if (!bag.items.length) break;
     }
@@ -388,6 +392,7 @@ export default async function (ctx) {
       } else {
         badSet.add(String(candidate.uid));
         markBad(ctx, candidate.uid);               // 这张真下不来，7 天内不再试
+        retriedSame = false;                       // 换下一张时它该有完整的一次免费重试
       }
       // 换袋子里下一张（不会再去试这张坏图）
       candidate = null;
@@ -444,7 +449,9 @@ export default async function (ctx) {
   shown[String(candidate.uid)] = {
     s: candidate.sample, w: candidate.sampleW, h: candidate.sampleH, m: shortSideOf(candidate),
     i: candidate.id, r: candidate.rating, l: cfg.ratioLabel, f: filterSig(cfg),
-    z: Math.round((candidate.sampleSize || 0) / 1024), t: candidate.created || 0,
+    z: Math.ceil((candidate.sampleSize || 0) / 1024), t: candidate.created || 0,
+    // 角标要用的两个事实：当初的时段天数、标签有没有被丢掉（0 会显示成「⚠时段」）
+    p: (meta.pd || 0), g: meta.tf ? 1 : 0,
     // 回放出来的条目要保住「当初是放宽档」的标记，否则每轮换一次就退化成严格档、然后卡死
     x: (meta.rl || candidate.x) ? 1 : 0,
     d: candidate.site === 'konachanR18' ? 1 : 0
@@ -592,7 +599,6 @@ function readConfig(env, family) {
     bandHi: band ? band[1] : 99,
     customOn,
     tolPct,
-    ratingLabel: allowed.map(x => x === 's' ? '全年龄' : x === 'q' ? '擦边' : '工口').join('+'),
     ratingTag: ratingTagFor(allowed),
     // 服务端标签只是第一道闸；本地再校验一次，
     // 防止「标签无结果→退回随机」时把没勾的等级漏进来
@@ -648,8 +654,13 @@ function hash32(str) {
 
 // 「筛选条件」指纹：标签、分级、排除项、最小短边。回放旧图前用它判断配不配。
 function filterSig(cfg) {
-  return hash32([cfg.tagsJoined, cfg.ratingAllowed.join(''),
-    cfg.excludeSeg.join(','), cfg.excludeExact.join(','), cfg.minW].join('|'));
+  return hash32([
+    cfg.tagsJoined, cfg.ratingAllowed.join(''),
+    cfg.excludeSeg.join(','), cfg.excludeExact.join(','), cfg.minW,
+    cfg.customOn ? 'C' + cfg.tolPct : 'L',          // 画幅容忍度
+    cfg.periodLabel + (cfg.matureAt ? 'M' : ''),     // 时段（用名字，别用按天变的 dateFilter）
+    cfg.sort                                        // 排序（权重档带 14 天成熟期）
+  ].join('|'));
 }
 
 // 注意不能把 dateFilter 放进来：它是「date:>2025-12-08」这种按当天算出来的字符串，
@@ -762,7 +773,7 @@ function expandShown(uid, raw) {
     rl: raw.l !== undefined ? raw.l : raw.rl,
     f: raw.f,
     x: raw.x,
-    meta: { pd: 0, rl: 0, tf: 0 }
+    meta: { pd: raw.p || 0, rl: raw.x ? 1 : 0, tf: raw.g ? 1 : 0 }
   };
 }
 
@@ -1124,7 +1135,8 @@ async function prefetchBag(ctx, cfg, sig) {
     const page = 1;
     // plan 跟主流程共用 pool.plan（以前各读各的，放宽档位不共享）
     const poolKey = K.pool + cfg.ratioLabel;
-    const pool = readJSON(ctx, poolKey) || {};
+    let pool = readJSON(ctx, poolKey) || {};
+    if (pool.sig && pool.sig !== sig) pool = { plan: null, sig };   // 换配置后旧的放宽档位不能再用
 
     // 真正要发请求了才记时间戳：早写的话，上面任何一个 early return 都会白烧 10 分钟窗口
     ctx.storage.set(K.lastPrefetch + cfg.ratioLabel, String(Date.now()));
