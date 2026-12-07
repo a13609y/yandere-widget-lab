@@ -492,7 +492,7 @@ const DEADLINE_MS = 18000;
 const META_TIMEOUT_MS = 8000;    // 单次元数据请求
 const IMG_TIMEOUT_MS = 12000;    // 单张图下载
 const SEARCH_BUDGET = 8;         // 单次 search() 的请求上限：放宽链最多 8 档，设 6 会永远跑不到最后两档
-const MAX_REQ_PER_RENDER = 10;   // 单次渲染的元数据请求总上限（放宽链会一层层叠，要 ≥ 档位数）
+const MAX_REQ_PER_RENDER = 12;   // 单次渲染的元数据请求总上限（一条完整的放宽链 8 档 + 再补 4 次翻页）
 
 // 「权重」档的两个固定值（不暴露成设置项）
 const MATURE_DAYS = 14;   // 成熟期：最近 14 天的投稿不参与，等分数涨完了再判
@@ -871,7 +871,7 @@ function variantCfg(cfg, meta) {
 // 依次尝试的档位序列：
 //   上次成功的档位（月切块时只放宽画幅/标签，不改日期）
 //   → 严格 → 去标签（仅设了标签时）→ 粗分档（仅开了自定义容忍时）
-//   → 时段阶梯「最多 3 档」（时段已经很长时可能只有 1 档）
+//   → 时段阶梯「最多 3 档」（时段已经很长时可能只有 1 档，periodDays=2190 时是 0 档）
 //     + 时段兜底「放宽到不限」（仅当有时段过滤、且没走月切块时才加；权重档仍保留 14 天成熟期）
 function buildAttempts(cfg, plan) {
   const strict = strictMeta(cfg);
@@ -963,6 +963,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
     if (r.items.length) {
       return {
         items: r.items, fresh: r.fresh, host: r.host, ok: true,
+        raw: r.raw,                     // 必须带回去：没有它 rawGot 恒为 0，块会被判成「薄」
         meta: r.meta,
         plan: sameMeta(r.meta, strictMeta(cfg)) ? null : r.meta
       };
@@ -1261,6 +1262,21 @@ async function download(ctx, url, cfg, referer) {
   const st = resp.status || 0;
   if (st === 429) { const e = new Error('图床限流'); e.status = 429; throw e; }
   if (st >= 400) { const e = new Error('图片 HTTP ' + st); e.status = st; throw e; }
+
+  // 有 Content-Length 就先判体积：超限直接跳过，不必把整个 body 拉下来
+  const declared = (() => {
+    try {
+      const h = resp.headers;
+      if (!h) return 0;
+      if (typeof h.get === 'function') return Number(h.get('content-length')) || 0;
+      return Number(h['content-length'] || h['Content-Length']) || 0;
+    } catch (e) { return 0; }
+  })();
+  if (declared > HARD_LIMIT_KB * 1024) {
+    const e = new Error('图片超过 ' + HARD_LIMIT_KB + 'KB');
+    e.status = 413;
+    throw e;
+  }
 
   const buf = await resp.arrayBuffer();
   const bytes = new Uint8Array(buf);
