@@ -222,7 +222,9 @@ export default async function (ctx) {
       let shiftedBlock = null;     // 本轮已经 shift 出去的时间块（出错要还回去）
       let searchFailed = false;
       let staleOnly = 0;           // 连续「返回了图但全都看过」的页数
-      let rawGot = 0;              // 源站这一块总共回了多少条（判断素材厚薄用，和「看不看过」无关）
+      // 取「单次 search 的最大值」而不是多页累加：块里只有 3 张图时，
+      // 6 页各回 3 条累加成 18 ≥ 12，会把薄块判成厚块
+      let rawGot = 0;
       const maxPages = bag.exhaustedAt ? 1 : 6;   // 库尽后的重搜只取 1 页（原来读的是局部 cfg.lightRetry，恒为 6）
       while (pages < maxPages && acc.length < cfg.bagSize && searches < 6) {
         try {
@@ -260,7 +262,7 @@ export default async function (ctx) {
           writeJSON(ctx, poolKey, pool);
 
           const got = (res.fresh && res.fresh.length) ? res.fresh : (res.items || []);
-          rawGot += res.raw || 0;               // 源站这一页回了多少条（过滤前，不是「没看过」那几条）
+          rawGot = Math.max(rawGot, res.raw || 0);   // 本次补袋里单次 search 回的最大条数（过滤前）
           const unseen = got.filter(it => !historySet.has(String(it.uid)) && !badSet.has(String(it.uid)));
           const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
           if (!unseen.length && ((res.stale && res.stale.length) || (got && got.length))) sawStale = true;
@@ -317,7 +319,7 @@ export default async function (ctx) {
       const uniq = dedupeVariants(acc, cfg.variantDedupe, cfg.artistCap);
       bag.items = (cfg.weighted ? weightedShuffle(uniq, cfg.weightK) : shuffleArr(uniq)).slice(0, cfg.bagSize);
       // 只有在「源站这一块本来就没什么图」时才放弃切块。
-      // rawGot = 源站回的总条数（不是过滤后的未看过数）；再加迟滞：
+      // rawGot = 补袋期间单次 search 回的最大条数（不是过滤后的未看过数，也不是多页累加）；再加迟滞：
       // 连续 2 次薄才关、连续 2 次厚才开，避免块与块之间来回抖
       // 只有「一条都没取回来且是被截断的」才不算薄（避免把没预算误判成没素材）
       const thin = !(truncated(cfg) && rawGot === 0) && rawGot < Math.min(12, cfg.bagSize);
@@ -1243,6 +1245,14 @@ function shuffleArr(arr) {
 
 /* ============================ 下载 ============================ */
 
+// WebP 必须验完整文件头：'RIFF' + 第 9~12 字节 'WEBP'。
+// 只看偏移 8 处的 'W''E' 会把任意在那儿恰好是 'WE' 的非图片文件误判成 WebP。
+function isWebP(bytes) {
+  return bytes.length >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+}
+
 async function download(ctx, url, cfg, referer) {
   // 只补裸空格/非 ASCII，不做 decodeURI→encodeURI：
   // 那一步会把 %28 %29（括号）、%21（!）解成字面量，图床就认不出文件、307 跳回图片页
@@ -1288,7 +1298,53 @@ async function download(ctx, url, cfg, referer) {
     throw e;
   }
 
-  const buf = await resp.arrayBuffer();
+  // 没有 Content-Length（分块传输）时上面的预检拦不住：改流式读，一超上限就 cancel。
+  // 环境不支持 resp.body.getReader 时自动退回 arrayBuffer。
+  let buf = null;
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let received = 0, over = false;
+    try {
+      for (;;) {
+        if (pastDeadline(cfg)) {                       // 流读到一半预算没了，别再挂着
+          try { await reader.cancel(); } catch (_) {}
+          const e = new Error('图片下载超时');
+          e.status = 0;
+          e.budget = true;
+          throw e;
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        if (received > HARD_LIMIT_KB * 1024) {
+          over = true;
+          try { await reader.cancel(); } catch (_) {}
+          break;
+        }
+        chunks.push(value);
+      }
+    } catch (e) {
+      if (e && (e.budget || e.status === 413)) throw e;
+      const err = new Error('图片下载中断');
+      err.status = 0;
+      err.transient = true;
+      throw err;
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
+    }
+    if (over) {
+      const e = new Error('图片超过 ' + HARD_LIMIT_KB + 'KB');
+      e.status = 413;
+      throw e;
+    }
+    const all = new Uint8Array(received);
+    let off = 0;
+    for (const ch of chunks) { all.set(ch, off); off += ch.byteLength; }
+    buf = all.buffer;
+  } else {
+    buf = await resp.arrayBuffer();
+  }
   const bytes = new Uint8Array(buf);
   if (bytes[0] === 0x3c) {          // '<' → 被重定向到图片页/风控页，多半是限流，不是这张图坏了
     const e = new Error('图床限流了，稍后重试');
@@ -1299,7 +1355,7 @@ async function download(ctx, url, cfg, referer) {
   const looksImage = (bytes[0] === 0xff && bytes[1] === 0xd8)
     || (bytes[0] === 0x89 && bytes[1] === 0x50)
     || (bytes[0] === 0x47 && bytes[1] === 0x49)
-    || (bytes[8] === 0x57 && bytes[9] === 0x45);
+    || isWebP(bytes);
   if (bytes.byteLength < 1024) {
     const e = new Error('图片内容异常（响应过短）');
     e.status = 0;
@@ -1326,7 +1382,7 @@ function detectMime(bytes) {
   if (bytes[0] === 0xff && bytes[1] === 0xd8) return 'image/jpeg';
   if (bytes[0] === 0x89 && bytes[1] === 0x50) return 'image/png';
   if (bytes[0] === 0x47 && bytes[1] === 0x49) return 'image/gif';
-  if (bytes[8] === 0x57 && bytes[9] === 0x45) return 'image/webp';
+  if (isWebP(bytes)) return 'image/webp';
   return 'image/jpeg';
 }
 
