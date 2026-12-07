@@ -389,6 +389,10 @@ export default async function (ctx) {
         badSet.add(String(candidate.uid));
         retriedSame = false;
         if (++transientHits >= 3) break;
+      } else if (e && e.status === 413) {
+        // 体积超过上限：只是这张图不合适，不是坏图 —— 只在本轮排除，不记 7 天黑名单
+        badSet.add(String(candidate.uid));
+        retriedSame = false;
       } else {
         badSet.add(String(candidate.uid));
         markBad(ctx, candidate.uid);               // 这张真下不来，7 天内不再试
@@ -741,7 +745,9 @@ function recycleFromHistory(history, shown, badSet, cached, cfg) {
     // 毫不相干的图，还会绕过排除项和最小短边。
     if (it.f !== undefined && it.f !== curFilter) continue;
     if (it.rl !== undefined && it.rl !== cfg.ratioLabel) continue;
-    if (!fitsCfg(it, cfg, !!it.x)) continue;   // 画幅容忍度 / 最小短边 / 体积都再复检一次
+    // 旧格式条目没有 x（当初是否走放宽档）→ 按粗分档放行，
+    // 否则它们永远过不了严格 band，等于整批历史图作废
+    if (!fitsCfg(it, cfg, it.x === undefined ? true : !!it.x)) continue;
     if (it.rating && cfg.ratingAllowed.indexOf(it.rating) < 0) continue;
     return it;
   }
@@ -766,9 +772,9 @@ function expandShown(uid, raw) {
     page: raw.page || (id ? 'https://' + (adult ? 'konachan.com' : 'konachan.net') + '/post/show/' + id : ''),
     sampleW: raw.w || raw.sampleW || 0,
     sampleH: raw.h || raw.sampleH || 0,
-    minSide: raw.m || 0,
-    sampleSize: (raw.z || 0) * 1024,
-    created: raw.t || 0,
+    minSide: raw.m || raw.minSide || 0,
+    sampleSize: raw.z ? raw.z * 1024 : (raw.sampleSize || 0),
+    created: raw.t || raw.created || 0,
     rating: raw.r || raw.rating || '',
     rl: raw.l !== undefined ? raw.l : raw.rl,
     f: raw.f,
@@ -783,7 +789,9 @@ function shortSideOf(it) {
   if (it.minSide) return Number(it.minSide) || 0;
   const ow = Number(it.width) || 0, oh = Number(it.height) || 0;
   if (ow && oh) return Math.min(ow, oh);
-  return Math.min(it.sampleW || 0, it.sampleH || 0);
+  // 拿不到原图尺寸就返回 0（= 未知，跳过这项检查），
+  // 绝不能用 sample 尺寸顶替：sample 长边一律 1500，横图短边只有 ~900，会被 MIN_W 全筛掉
+  return 0;
 }
 
 function fitsCfg(it, cfg, ratioLoose) {
@@ -858,7 +866,7 @@ function variantCfg(cfg, meta) {
   return c;
 }
 
-// 依次尝试的档位序列（严格 → 去标签 → 粗分档 → 评分阶梯 → 时段阶梯 → 全放开）
+// 依次尝试的档位序列（上次档位 → 严格 → 去标签 → 粗分档 → 时段阶梯）
 function buildAttempts(cfg, plan) {
   const strict = strictMeta(cfg);
   const withTags = cfg.tags.length > 0;
@@ -996,7 +1004,7 @@ function normalize(list, host, meta) {
       sample: sample,          // 不用 file_url 兜底：原图直链未登录会被 307 回图片页
       sampleW,
       sampleH,
-      sampleSize: sampleSize || Number(p.file_size) || 0,
+      sampleSize: sampleSize,   // 只认 sample_file_size；缺失就留 0（未知），别拿原图体积冒充
       width: Number(p.width) || 0,
       height: Number(p.height) || 0,
       rating: p.rating || '',
@@ -1136,16 +1144,15 @@ async function prefetchBag(ctx, cfg, sig) {
     // plan 跟主流程共用 pool.plan（以前各读各的，放宽档位不共享）
     const poolKey = K.pool + cfg.ratioLabel;
     let pool = readJSON(ctx, poolKey) || {};
-    if (pool.sig && pool.sig !== sig) pool = { plan: null, sig };   // 换配置后旧的放宽档位不能再用
-
-    // 真正要发请求了才记时间戳：早写的话，上面任何一个 early return 都会白烧 10 分钟窗口
-    ctx.storage.set(K.lastPrefetch + cfg.ratioLabel, String(Date.now()));
+    if (pool.sig !== sig) pool = { plan: null, sig };   // 换配置（或旧对象没有 sig）后，旧的放宽档位不能再用
 
     const res = await search(ctx, c, page, pool.plan, badSet, historySet, null);
     if (!res.ok || !res.items.length) {
       writeJSON(ctx, bagKey(cfg), bag);   // 块已经 shift 掉了，不写回下次还会重试同一块
-      return;
+      return;                             // 失败不记时间戳：下次缓存命中还能再试一次
     }
+    // 成功才记时间戳（失败也记的话，10 分钟窗口等于白烧）
+    ctx.storage.set(K.lastPrefetch + cfg.ratioLabel, String(Date.now()));
     const add = dedupeVariants(res.items, cfg.variantDedupe, cfg.artistCap);
     const have = new Set((bag.items || []).map(it => String(it.uid)));
     const seen = new Set((readJSON(ctx, K.history) || []).map(String));
