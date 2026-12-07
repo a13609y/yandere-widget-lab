@@ -1,51 +1,51 @@
 // ==UserScript==
-// @Name         yande.re 动漫图小组件
+// @Name         Konachan 动漫图小组件
 // @Platform     Egern
 // @Type         generic
 // @Author       Cuttlefish
-// @WebURL       https://yande.re/
+// @WebURL       https://konachan.com/
 // @Version      1.0.0
 // ==/UserScript==
 
 /* ================================================================
- * yande.re / Konachan 小组件（Moebooru 接口，免登录）
+ * Konachan 小组件（Moebooru 接口，免登录）
  *
- * 接口：https://yande.re/post.json?tags=order:random+landscape+rating:s&limit=20
+ * 接口：https://konachan.com/post.json?tags=order:random+landscape+rating:s&limit=100
  *   order:random   必须放在标签串最前面，否则不生效
  *   rating:s       全年龄 / rating:q 擦边 / rating:e 工口；用 -rating:e 表示「不含工口」
- *   标签用 + 连接表示 AND，yande.re 没有全文搜索，只能按标签
+ *   标签用空格分隔后再整体 encodeURIComponent，表示 AND
  *
  * 为什么用这个源：sample 图长边 1500px、通常 200~500KB，
  * 不压缩也够清晰、体积也压得住（Wallhaven 只有 432×243 的固定裁切缩略图）
  *
  * ── 环境变量（全部可选）────────────────────────────────────────
  * TAGS        标签，多个用空格/逗号分隔（AND 关系）；留空 = 随机
- * SITE        自动 / yande.re / Konachan；自动 = 先 yande.re，空了再试 Konachan
  * RATIO_SMALL / MEDIUM / LARGE / XLARGE
  *             每个尺寸单独的画幅：方图 / 横图 / 竖图 / 不限
- * RATING      仅全年龄 / 含擦边 / 全部                                默认 仅全年龄
  * MIN_W       sample 最短边下限（像素），太低会糊                     默认 1024
  * COOLDOWN    换图间隔（分钟），0 = 每次刷新都换                      默认 30
- * NO_REPEAT   防重复窗口（按作品 id，全尺寸共用）                     默认 100
  * SHOW_INFO   显示分辨率/评分                                        默认 true
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.3-lab';
+const SCRIPT_VER = 'v8.4-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
 const HOSTS = {
-  yande: 'https://yande.re/post.json',
   konachan: 'https://konachan.net/post.json',
   konachanR18: 'https://konachan.com/post.json'
 };
 
 const SITE_DOMAIN = {
-  yande: 'yande.re',
   konachan: 'konachan.net',
   konachanR18: 'konachan.com'
 };
+
+// 洗牌袋按画幅分槽：sig 里有 ratioLabel，共用一份键会互相把对方的袋子冲掉
+function bagKey(cfg) {
+  return 'lab_yd_bag_' + ((cfg && cfg.ratioLabel) || 'any');
+}
 
 const K = {
   cache: 'lab_yd_cache_',    // + family｜lab_ 前缀，和正式版共用设备时不串味
@@ -54,11 +54,10 @@ const K = {
   lastShow: 'lab_yd_lastshow_',  // + family
   debug: 'lab_yd_debug',
   bad: 'lab_yd_bad',         // 下不下来的图（id → 时间戳），7 天内不再试
-  bag: 'lab_yd_bag',         // 洗牌袋：一页清单洗好后逐张发
   shown: 'lab_yd_shown'      // 最近展示过的图的元数据（回放用）
 };
 
-// yande.re / Konachan 的标签全是英文（罗马字），中文直接查是 0 条。
+// Konachan 的标签全是英文（罗马字），中文直接查是 0 条。
 // 这里放一张常用中文→标签的别名表，命中的会自动替换；没命中的原样发出去（然后再回退随机）
 const TAG_ALIAS = {
   '初音': 'hatsune_miku', '初音未来': 'hatsune_miku', 'miku': 'hatsune_miku',
@@ -115,7 +114,7 @@ const DEFAULT_RATIO = {
   systemExtraLarge: '横图'
 };
 
-// yande.re / Konachan 的 rating 只有三个值：
+// Konachan 的 rating 只有三个值：
 //   s = safe（全年龄）、q = questionable（擦边）、e = explicit（工口）
 // 选项按「要哪几种」来给，不是递进关系：
 const RATING_TAG = {
@@ -139,11 +138,11 @@ const RATING_ALLOWED = {
   '全部（含工口）': ['s', 'q', 'e']
 };
 
-// 排除用的敏感标签。yande.re 的 -tag 反选实测无效（只对 rating: 这类元标签生效），
+// 排除用的敏感标签。-tag 反选只对 rating: 这类元标签生效，
 // 所以只能抓回来后在本地按标签精确匹配剔除
 const EXCLUDE_PRESETS = [
-  { key: 'EX_NIPPLE', tags: ['nipple', 'nipples'] },          // 露点（单复数都排）
-  { key: 'EX_PANEL', tags: ['4koma'], on: true },             // 多格漫画（仅 yande.re 有效），默认开
+  { key: 'EX_NIPPLE', tags: ['nipples'] },                    // 露点（Konachan 只有复数写法）
+  { key: 'EX_PANEL', tags: ['4koma'], on: true },             // 多格漫画（Konachan 上该标签基本没有图，留着无副作用）
   // 「白色」只按整词匹配：konachan 上 white_hair 有上万条，按段匹配会把白毛角色全灭
   { key: 'EX_WHITE', tags: ['white', 'transparent_background', 'transparent'], exact: true, on: true }   // 白底/透明底在桌面组件上都很难看，默认开
   // 其余排除项（胖次/内衣/透视/裸体/骆驼趾/萝莉/捆绑）已删除：
@@ -151,7 +150,7 @@ const EXCLUDE_PRESETS = [
 ];
 
 const HARD_LIMIT_KB = 1200;   // 单张超过这个体积就跳过（iOS 桌面画不出来）
-// 图床（files.yande.re 等）偶尔会返回风控网页而不是图片，用浏览器 UA 过掉大部分
+// 图床偶尔会返回风控网页而不是图片，用浏览器 UA 过掉大部分
 const IMG_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
 
 export default async function (ctx) {
@@ -160,7 +159,7 @@ export default async function (ctx) {
   const now = Date.now();
 
   if (family === 'accessoryInline') {
-    return { type: 'widget', children: [{ type: 'text', text: 'yande.re', maxLines: 1 }] };
+    return { type: 'widget', children: [{ type: 'text', text: 'Konachan', maxLines: 1 }] };
   }
   if (family === 'accessoryCircular' || family === 'accessoryRectangular') {
     return buildAccessory(ctx, family, cfg);
@@ -200,12 +199,11 @@ export default async function (ctx) {
   // ── 洗牌袋 ──────────────────────────────────────────────
   // 一次只向源站要「一页清单」（100 条元数据，不下载图片），本地洗牌后逐张发；
   // 一袋之内绝不重复，袋与袋之间用「允许回放比例」控制重叠。
-  let bag = readJSON(ctx, K.bag) || {};
+  let bag = readJSON(ctx, bagKey(cfg)) || {};
   if (bag.sig !== sig || !Array.isArray(bag.items)) bag = { sig, items: [], srcTurn: bag.srcTurn || 0 };
   const shown = readJSON(ctx, K.shown) || {};
 
   let candidate = null;
-  let staleItem = null;          // 袋里只剩旧图时留下的第一张（库尽兜底）
   let recycled = false;
   let searches = 0;
   let lastError = '';
@@ -213,29 +211,29 @@ export default async function (ctx) {
 
   // ① 按比例「回放」最久没出现的一张（默认 20%，均匀撒开，不会连着撞同一张）
   if (cfg.repeatPct > 0 && history.length && Math.random() * 100 < cfg.repeatPct) {
-    const holdId = cached && (cached.uid || cached.id) ? String(cached.uid || cached.id) : '';
-    for (let i = 0; i < history.length; i++) {
-      if (history.length - i <= 8) break;          // 最近 8 次出现过的就别回放了，免得“刚看完又看到”
-      const id = String(history[i]);
-      const it = shown[id];
-      if (it && it.sample && id !== holdId && !badSet.has(id)) { candidate = it; recycled = true; break; }
-    }
+    const it = recycleFromHistory(history, shown, badSet, cached, cfg);
+    if (it) { candidate = it; recycled = true; }
   }
 
-  // ② 否则从袋里拿一张；袋空就补一袋
-  while (!candidate && searches < 4) {
+  // ② 库尽冷却期内不重搜：直接按「最久没出现过」轮换。
+  //    以前库尽后每次刷新都会重跑一轮 4 次搜索（约 12~30 个请求）然后原地不动，
+  //    既换了不图又白打请求；现在 6 小时内只轮换、不发请求。
+  const exhaustCd = bag.exhaustedAt && (now - bag.exhaustedAt) < EXHAUST_RECHECK_MS;
+  if (!candidate && exhaustCd) {
+    const it = recycleFromHistory(history, shown, badSet, cached, cfg);
+    if (it) { candidate = it; recycled = true; }
+  }
+
+  // ③ 否则从袋里拿一张；袋空就补一袋
+  while (!candidate && !exhaustCd && searches < 4) {
     if (!bag.items.length) {
-      // 一页里常有“批量上传大户”占掉大半（实测某画师一个月内几十张），
-      // 所以按画师去重后往往不够装一袋 → 再取一页合并，最多 3 页
+      // 一页里常有「批量上传大户」占掉大半（实测 Konachan 一页 100 条里 38 条同一个人），
+      // 按画师设了上限之后一页只剩几张 → 多取几页合并，最多 6 页
       let acc = [];
       let pages = 0;
-      // yande 单源 + 随机/权重：一次就拿了整个月（300 条），再翻是同一页，白花 4 秒
-      const maxPages = (cfg.site === 'yande' && isRandomLike(cfg)) ? 1 : 3;
+      const maxPages = cfg.lightRetry ? 1 : 6;
       while (pages < maxPages && acc.length < cfg.bagSize && searches < 6) {
         try {
-          const yandeRandomWithDate = cfg.site === 'yande' && isRandomLike(cfg);
-
-          // 时段切块：从「块袋」里抽一块（3 个连续自然月），只在这一块里取图
           let c = cfg;
           if (cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
             if (!Array.isArray(bag.blocks) || !bag.blocks.length) bag.blocks = shuffleArr(blockKeys(cfg.periodDays));
@@ -249,12 +247,14 @@ export default async function (ctx) {
               bag.lastBlock = blk.label;
             }
           }
-          // 取页要在月切块之后算：月份区间只有 5~6 页，翻到第 20 页必然空响应
-          const page = isRandomLike(cfg)
-            ? (yandeRandomWithDate ? 1 + Math.floor(Math.random() * pageCapFor(c)) : 1 + Math.floor(Math.random() * 3))
-            : Math.max(1, pool.page || 1);
+          // 有库尽记录但冷却已过 → 这次只做一次轻量重搜（1 档 1 页），确认是不是真没新图了
+          if (bag.exhaustedAt) c = Object.assign({}, c, { lightRetry: true });
+          // order:random 每次请求都会重新随机（实测连打三次 page=1 的并集 284/300），
+          // 所以随机/权重档根本不需要翻页：固定 page=1 就是全块均匀抽样。
+          // 以前随机抽页 1..14，块里只有 100 张时 13/14 的请求落在空页上 →
+          // 4 次搜索全空就被误判成「库尽」，剩下的图再也取不到。
+          const page = isRandomLike(cfg) ? 1 : Math.max(1, pool.page || 1);
 
-          // 回到「Konachan 优先，空了才用 yande」；不再两源轮换（两站图基本重合，轮换没好处）
           const res = await search(ctx, c, page, pool.plan, badSet, historySet);
           pages++;
           searches++;
@@ -265,14 +265,11 @@ export default async function (ctx) {
 
           const got = (res.fresh && res.fresh.length) ? res.fresh : (res.items || []);
           const unseen = got.filter(it => !historySet.has(String(it.uid)) && !badSet.has(String(it.uid)));
-          const add = unseen.length ? unseen : got.filter(it => !badSet.has(String(it.uid))).slice(0, 3);
+          const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
           if (!add.length) continue;      // 这页/这个月没货 → 换下一页（最多 3 页），别直接放弃
           // 跨页也去重（同一张图两页都可能出现）
           const have = new Set(acc.map(it => String(it.uid)));
           add.forEach(it => { if (!have.has(String(it.uid))) { have.add(String(it.uid)); acc.push(it); } });
-          // yande 走的是「大页模式」（limit=300 且固定 page=1，整月一次拿完），
-          // 再翻一次只会拿到一模一样的一页 → 直接结束（自动模式下 Konachan 挂了回退到 yande 时尤其浪费）
-          if (res.host === 'yande' && isRandomLike(cfg)) break;
         } catch (e) {
           lastError = (e && e.message) || '搜索失败';
           errorStatus = e && e.status ? e.status : null;
@@ -288,15 +285,16 @@ export default async function (ctx) {
           bag.emptyBlocks = 0;
         }
         bag.items = [];
-        writeJSON(ctx, K.bag, bag);
+        writeJSON(ctx, bagKey(cfg), bag);
         continue;
       }
       bag.emptyBlocks = 0;
-      const uniq = dedupeVariants(acc, cfg.variantDedupe, cfg.artistDedupe);
+      const uniq = dedupeVariants(acc, cfg.variantDedupe, cfg.artistCap);
       bag.items = (cfg.weighted ? weightedShuffle(uniq, cfg.weightK) : shuffleArr(uniq)).slice(0, cfg.bagSize);
-      // 一袋装不满（素材太薄，比如只勾工口）→ 下次别切月了，用整个时段兜，池子大得多
-      bag.noMonth = bag.items.length < Math.min(12, cfg.bagSize);
-      writeJSON(ctx, K.bag, bag);
+      // 只有在「源站这一块本来就没什么图」时才放弃切块。
+      // 注意要按 acc（去重前）判断：按画师上限砍掉大半属于正常现象，不该把月切块关掉
+      bag.noMonth = acc.length < Math.min(12, cfg.bagSize);
+      writeJSON(ctx, bagKey(cfg), bag);
       if (!bag.items.length) break;
     }
     if (bag.items.length) {
@@ -307,15 +305,25 @@ export default async function (ctx) {
         if (!next) continue;
         const nextId = String(next.uid);
         if (badSet.has(nextId)) continue;
-        if (historySet.has(nextId)) { staleItem = staleItem || next; continue; }   // 全旧时兜底用
+        if (historySet.has(nextId)) continue;      // 看过的直接扔，不再留作兜底
         candidate = next;
       }
-      writeJSON(ctx, K.bag, bag);
+      writeJSON(ctx, bagKey(cfg), bag);
     }
   }
 
-  // 袋翻空了、补袋也没补出新的（库尽）→ 用袋里留下的那张旧图，别直接报错
-  if (!candidate && staleItem) candidate = staleItem;
+  // 搜完还是空（整块都看过了 / 库尽）→ 按「最久没出现过」轮换，并把状态记为库尽
+  if (!candidate) {
+    const it = recycleFromHistory(history, shown, badSet, cached, cfg);
+    if (it) {
+      candidate = it;
+      recycled = true;
+      if (!exhaustCd) bag.exhaustedAt = now;       // 6 小时内不再白跑请求
+      writeJSON(ctx, bagKey(cfg), bag);
+    }
+  } else if (!recycled) {
+    bag.exhaustedAt = 0;                            // 又拿到真正的新图 → 解除库尽状态
+  }
 
   if (!candidate) {
     if (cached && cached.dataUri) {
@@ -329,9 +337,8 @@ export default async function (ctx) {
   let tries = 0;
   let transientHits = 0;
   let retriedSame = false;                          // 同一张图是否已经重试过一次
-  // candidate.site 是内部 key（yande / konachan / konachanR18），必须换成真实域名：
-  // 拼错成 https://yande/ 时 yande 的图床会 307 回图片页（表现为“加载不出图”）
-  const referer = 'https://' + (SITE_DOMAIN[candidate.site] || candidate.site || 'yande.re') + '/';
+  // candidate.site 是内部 key（konachan / konachanR18），必须换成真实域名
+  const referer = 'https://' + (SITE_DOMAIN[candidate.site] || 'konachan.com') + '/';
   while (!img && candidate && tries < 4) {
     tries++;
     try {
@@ -340,7 +347,7 @@ export default async function (ctx) {
       lastError = (e && e.message) || '图片下载失败';
       if (e && (e.status === 429 || e.status === 403)) { errorStatus = e.status; break; }
       if (e && e.transient) {
-        // 图床的 307/HTML 多数是暂时的（yande 会间歇性把 sample 跳回图片页）
+        // 图床的 307/HTML 多数是暂时的（被风控时会跳回图片页）
         // 先原样重试一次，还不行再换一张；都不算坏图
         if (!retriedSame) { retriedSame = true; continue; }
         badSet.add(String(candidate.uid));
@@ -356,7 +363,7 @@ export default async function (ctx) {
         const next = bag.items.shift();
         if (next && !badSet.has(String(next.uid)) && !historySet.has(String(next.uid))) candidate = next;
       }
-      writeJSON(ctx, K.bag, bag);
+      writeJSON(ctx, bagKey(cfg), bag);
       writeJSON(ctx, poolKey, pool);
     }
   }
@@ -402,13 +409,14 @@ export default async function (ctx) {
   while (history.length > cfg.maxHistory) history.shift();
   writeJSON(ctx, K.history, history);
   // 记住最近展示过的图（只留元数据，不含 base64），供「回放」用
+  // 只留回放真正要用的字段（原样存 meta/tags 会让这个键涨到 400KB 以上）
   shown[String(candidate.uid)] = {
-    id: candidate.id, uid: candidate.uid, site: candidate.site, page: candidate.page, sample: candidate.sample,
+    uid: candidate.uid, id: candidate.id, site: candidate.site, sample: candidate.sample,
     sampleW: candidate.sampleW, sampleH: candidate.sampleH, sampleSize: candidate.sampleSize,
-    rating: candidate.rating, score: candidate.score, tags: candidate.tags, meta: candidate.meta
+    rating: candidate.rating, rl: cfg.ratioLabel
   };
   const keepShown = {};
-  history.slice(-300).forEach(id => { const k = String(id); if (shown[k]) keepShown[k] = shown[k]; });
+  history.slice(-SHOWN_KEEP).forEach(id => { const k = String(id); if (shown[k]) keepShown[k] = shown[k]; });
   writeJSON(ctx, K.shown, keepShown);
   ctx.storage.set(K.lastShow + family, String(now));
   writeJSON(ctx, K.debug, {
@@ -427,10 +435,15 @@ export default async function (ctx) {
 //   热度 = 小袋子、按月切块、10% 回放（榜单走完一定会回头）
 //   权重 = 大袋子、按月切块、按分数加权洗牌、不回放 + 14 天成熟期
 const SORT_PRESETS = {
-  random: { bagSize: 50, monthSlice: true,  variantDedupe: true, artistDedupe: false, repeatPct: 0 },
-  score:  { bagSize: 30, monthSlice: true,  variantDedupe: true, artistDedupe: false, repeatPct: 10 },
-  weight: { bagSize: 40, monthSlice: true,  variantDedupe: true, artistDedupe: false, repeatPct: 0 }
+  random: { bagSize: 50, monthSlice: true,  variantDedupe: true, artistCap: 8, repeatPct: 0 },
+  score:  { bagSize: 30, monthSlice: true,  variantDedupe: true, artistCap: 6, repeatPct: 10 },
+  weight: { bagSize: 40, monthSlice: true,  variantDedupe: true, artistCap: 8, repeatPct: 0 }
 };
+
+// 库尽后的重搜冷却：期间只按历史轮换，不再向源站要数据
+const EXHAUST_RECHECK_MS = 6 * 3600 * 1000;
+// 回放只保留最近这么多条的元数据（history 记得更久，但没有元数据就没法再显示）
+const SHOWN_KEEP = 800;
 
 // 「权重」档的两个固定值（不暴露成设置项）
 const MATURE_DAYS = 14;   // 成熟期：最近 14 天的投稿不参与，等分数涨完了再判
@@ -489,7 +502,7 @@ function readConfig(env, family) {
   const sort = /权重|weight|最新|date/i.test(sortLabel) ? 'weight' : (/热度|score/i.test(sortLabel) ? 'score' : 'random');
   const preset = SORT_PRESETS[sort] || SORT_PRESETS.random;
 
-  // 时段：yande.re 支持 date:>YYYY-MM-DD（也支持 date:A..B / date:<YYYY-MM-DD），不支持 age:
+  // 时段：Konachan 支持 date:>YYYY-MM-DD、date:A..B、date:<YYYY-MM-DD
   const periodLabel = s('PERIOD', '三年内');
   const periodDays = {
     '一天内': 1, '一周内': 7, '一个月内': 30, '三个月内': 90,
@@ -515,9 +528,6 @@ function readConfig(env, family) {
     return { seg: Array.from(new Set(seg)), exact: Array.from(new Set(exact)) };
   })();
 
-  const siteLabel = s('SITE', '自动');
-  const site = /konachan/i.test(siteLabel) ? 'konachan' : (/yande/i.test(siteLabel) ? 'yande' : 'auto');
-
   const rawTags = s('TAGS', '')
     .split(/[\s,，、|]+/)
     .map(x => x.trim())
@@ -530,7 +540,6 @@ function readConfig(env, family) {
     tagsJoined: rawTags.join(' '),
     sort,
     sortLabel: sort === 'weight' ? '权重' : (sort === 'score' ? '热度' : '随机'),
-    site,
     periodLabel,
     periodDays,
     dateFilter,
@@ -550,7 +559,7 @@ function readConfig(env, family) {
     minW: int('MIN_W', 1024, 200, 4000),
     minScore: 0,        // v6.0 起不提供最低评分选项：实测高分档候选集太小，只会原地轮换
     cooldownMin: int('COOLDOWN', 30, 0, 24 * 60),
-    maxHistory: 400,   // 固定值：40~50 张/袋 × 8~10 袋，够覆盖一整轮切块
+    maxHistory: 1200,  // 记忆窗口：Konachan 单块（3 个自然月）约 1200 张，够覆盖一整块
     showInfo: bool('SHOW_INFO', false),   // 默认不显示，想看再手动打开
     // 洗牌参数由「排序」决定（见 SORT_PRESETS），不再单独暴露成变量
     weighted: sort === 'weight',
@@ -559,7 +568,7 @@ function readConfig(env, family) {
     repeatPct: preset.repeatPct,
     bagSize: preset.bagSize,
     monthSlice: preset.monthSlice,
-    artistDedupe: preset.artistDedupe,
+    artistCap: preset.artistCap,
     variantDedupe: preset.variantDedupe,
     debug: bool('DEBUG', false),
     timeoutMs: 20000
@@ -586,7 +595,7 @@ function uiSignature(cfg) {
 }
 
 function signature(cfg) {
-  return [cfg.tagsJoined, cfg.sort, cfg.dateFilter, cfg.site, cfg.ratioLabel, cfg.customOn ? 'C' + cfg.tolPct : 'L', cfg.ratingAllowed.join(''), cfg.minW, cfg.minScore, cfg.excludeSeg.join(',') + '|' + cfg.excludeExact.join(','), cfg.repeatPct, cfg.bagSize, cfg.monthSlice].join('|');
+  return [cfg.tagsJoined, cfg.sort, cfg.dateFilter, cfg.ratioLabel, cfg.customOn ? 'C' + cfg.tolPct : 'L', cfg.ratingAllowed.join(''), cfg.minW, cfg.minScore, cfg.excludeSeg.join(',') + '|' + cfg.excludeExact.join(','), cfg.repeatPct, cfg.bagSize, cfg.monthSlice].join('|');
 }
 
 function nextIso(minutes) {
@@ -594,7 +603,7 @@ function nextIso(minutes) {
 }
 
 function emptyHint(cfg) {
-  if (cfg.tags.length) return '「' + cfg.tagsJoined + '」在 yande.re / Konachan 没有结果，试试换成更常见的标签（例如 landscape、hatsune_miku）';
+  if (cfg.tags.length) return '「' + cfg.tagsJoined + '」在 Konachan 没有结果，试试换成更常见的标签（例如 landscape、hatsune_miku）';
   return '没有取到图片，稍后会自动重试';
 }
 
@@ -606,10 +615,7 @@ function konachanHostFor(cfg) {
 }
 
 function hostsFor(cfg) {
-  const kHost = konachanHostFor(cfg);
-  if (cfg.site === 'yande') return ['yande'];
-  if (cfg.site === 'konachan') return [kHost];
-  return [kHost, 'yande'];          // 自动：Konachan 先（量大、一次给 100 条），空了再 yande.re
+  return [konachanHostFor(cfg)];    // 单源：只走 Konachan（.net 全年龄 / .com 含 q·e）
 }
 
 // 注意：标签之间必须用「空格」分隔再整体 encodeURIComponent。
@@ -626,14 +632,43 @@ function dateFilterFor(days, matureAt) {
 }
 
 // 「随机」和「权重」都是随机取样，取页/翻页策略一致，只是「权重」多一道加权洗牌
-// 单月切块时源站只有 5~6 页（实测 yande 单月 400~600 张、Konachan 700~800 张）；
-// 不切月时（整个时段）页数很多，随机翻到 20 页没问题
+// Konachan 单个 3 个月块实测约 1272 张 rating:s（= 13 页 × 100）。
+// 原来的 5 页只够 500 张，块里 60% 的图永远抽不到 —— 这是「看起来在去重、其实池子只有一半」的主因。
 function pageCapFor(cfg) {
-  return cfg.monthLock ? 5 : 20;
+  return cfg.monthLock ? 14 : 40;   // 只对「热度」（顺序翻页）有意义
 }
 
 function isRandomLike(cfg) {
   return cfg.sort === 'random' || cfg.sort === 'weight';
+}
+
+// 库尽时按「最久没出现过」轮换：history 是从旧到新排的，所以从头扫就是 LRU 顺序。
+// 注意 history 是全尺寸共用的，这里必须按当前尺寸的画幅/分级再筛一遍，
+// 否则方图槽位可能被一张横图占掉。
+function recycleFromHistory(history, shown, badSet, cached, cfg) {
+  const holdId = cached && (cached.uid || cached.id) ? String(cached.uid || cached.id) : '';
+  for (let i = 0; i < history.length; i++) {
+    const id = String(history[i]);
+    if (id === holdId || badSet.has(id)) continue;
+    const it = shown[id];
+    if (!it || !it.sample) continue;      // 元数据被裁掉了，没法再显示
+    if (it.rl !== undefined ? it.rl !== cfg.ratioLabel : !fitsCfg(it, cfg)) continue;
+    if (it.rating && cfg.ratingAllowed.indexOf(it.rating) < 0) continue;
+    return it;
+  }
+  return null;
+}
+
+function fitsCfg(it, cfg) {
+  if (it.rating && cfg.ratingAllowed.indexOf(it.rating) < 0) return false;
+  if (cfg.ratioMode === 'band') {
+    const ar = it.sampleW && it.sampleH ? it.sampleW / it.sampleH : 0;
+    if (ar && (ar < cfg.bandLo || ar >= cfg.bandHi)) return false;
+  }
+  const shortSide = Math.min(it.sampleW || 0, it.sampleH || 0);
+  if (shortSide && shortSide < cfg.minW * 0.6) return false;
+  if (it.sampleSize && it.sampleSize / 1024 > HARD_LIMIT_KB) return false;
+  return true;
 }
 
 // 按月切块时把月份区间上限压到成熟期之前；整月都被吃掉就返回 null（跳过这个月）
@@ -646,14 +681,10 @@ function clipRange(cfg, rg) {
 }
 
 function buildTagString(cfg, useTags) {
-  // yande.re 的 order:random 叠加 date: 只回 0~3 条（服务端毛病），
-  // 这时改用 order:date + 随机页：仍然是“随机挑一批”，但落在时段内且数量正常
+  // Konachan 的 order:random 叠日期区间是正常的（每次请求重新随机、返回满 100 条），
+  // 不像 yande.re 那样会退化成 0~3 条，所以不需要换 order:date 绕。
   const orderName = cfg.sort === 'weight' ? 'random' : (cfg.sort || 'random');
-  // yande.re 的 order:random 叠加「区间」或「date:>」会退化（0~3 条），只叠 date:< 上限时正常
-  // yande.re 的 order:random 是个半残：无日期只回 ~20 条、带 date:< 回 ~15 条、带区间 0 条，
-  // 所以只要是「随机/权重」档走 yande，就一律换成 order:date + 随机页（每页照样 100 条）
-  const yandeRandom = (cfg.site === 'yande' || cfg.forceOrderDate) && isRandomLike(cfg);
-  const parts = ['order:' + (yandeRandom ? 'date' : orderName)];   // 必须第一个，否则排序失效
+  const parts = ['order:' + orderName];   // 必须第一个，否则排序失效
   if (useTags && cfg.tags.length) parts.push(...cfg.tags);
   if (cfg.ratingTag) parts.push(cfg.ratingTag);
   // 评分也交给服务端：本地「先随机抽 100 张再筛掉低分」等于白抽一大半，
@@ -731,9 +762,7 @@ function buildAttempts(cfg, plan) {
 
   // 时段阶梯：保住评分
   if (cfg.dateFilter && !cfg.monthLock) {
-    let days = PERIOD_LADDER.filter(d => d > (cfg.periodDays || 0));
-    // yande.re 的 order:random 叠加 date 几乎必空（实测 0~3 条），中间档位纯浪费请求，直接跳到不限
-    if (cfg.site === 'yande' && isRandomLike(cfg)) days = [];
+    const days = PERIOD_LADDER.filter(d => d > (cfg.periodDays || 0));
     days.slice(0, 3).forEach(d => {
       list.push({
         cfg: Object.assign({}, cfg, { dateFilter: dateFilterFor(d, cfg.matureAt), periodDays: d }),
@@ -774,13 +803,8 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
       if (budget <= 0) return { items: [] };
       budget--;
       const host = hostList[i];
-      // 轮到 yande 且带时段时，它的 order:random 只回 0~3 条 → 换成 order:date
-      const cc = (host === 'yande' && isRandomLike(c) && c.dateFilter) ? Object.assign({}, c, { forceOrderDate: true }) : c;
-      // yande 的随机/权重档：一次要 300 条（单月总量 400~600，基本一页拿完），避免翻 3 页白等
-      const bigPage = host === 'yande' && isRandomLike(c);
-      const limit = bigPage ? 300 : 100;
-      const page = bigPage ? 1 : pg;
-      const url = HOSTS[host] + '?tags=' + encodeURIComponent(buildTagString(cc, useTags)) + '&limit=' + limit + '&page=' + page;
+      const cc = c;
+      const url = HOSTS[host] + '?tags=' + encodeURIComponent(buildTagString(cc, useTags)) + '&limit=100&page=' + pg;
       try {
         const items = normalize(await fetchJson(ctx, url, cc), host, sent)
           .filter(it => passesFilter(it, c) && !(skipSet && skipSet.has(String(it.uid))));   // 下不来的图当不存在，好让放宽链继续往下走（注意键是 uid/md5，不是 post id）
@@ -797,7 +821,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
     return { items: [] };
   };
 
-  const attempts = buildAttempts(cfg, plan);
+  const attempts = cfg.lightRetry ? buildAttempts(cfg, plan).slice(0, 1) : buildAttempts(cfg, plan);
   const reachable = () => (okHosts.length ? Array.from(new Set(okHosts)) : hosts);
 
   for (let i = 0; i < attempts.length; i++) {
@@ -850,9 +874,9 @@ function normalize(list, host, meta) {
     return {
       id: p.id,
       site: host,
-      page: 'https://' + (SITE_DOMAIN[host] || 'yande.re') + '/post/show/' + p.id,
+      page: 'https://' + (SITE_DOMAIN[host] || 'konachan.com') + '/post/show/' + p.id,
       file: p.file_url || '',
-      sample: sample,          // 不用 file_url 兜底：yande 的 /image/ 原图未登录会被 307 回图片页
+      sample: sample,          // 不用 file_url 兜底：原图直链未登录会被 307 回图片页
       sampleW,
       sampleH,
       sampleSize: sampleSize || Number(p.file_size) || 0,
@@ -975,7 +999,7 @@ function monthRange(key) {
 // 显示的还是旧图，用户无感；等到真该换图时，袋里已有货，只剩下载这一步。
 async function prefetchBag(ctx, cfg, sig) {
   try {
-    const bag = readJSON(ctx, K.bag) || {};
+    const bag = readJSON(ctx, bagKey(cfg)) || {};
     if (bag.sig !== sig) return;
     const size = cfg.bagSize || 50;
     if (Array.isArray(bag.items) && bag.items.length >= Math.max(8, Math.floor(size / 2))) return;
@@ -996,19 +1020,19 @@ async function prefetchBag(ctx, cfg, sig) {
         bag.blocks = [];
       }
     }
-    const page = isRandomLike(cfg)
-      ? (c.dateFilter && cfg.site === 'yande' ? 1 + Math.floor(Math.random() * pageCapFor(c)) : 1 + Math.floor(Math.random() * 3))
-      : Math.max(1, pool_page(bag, pageCapFor(c)));
+    // 随机/权重：order:random 本身每次都不重样，固定首页即可（与主流程一致）
+    const page = isRandomLike(cfg) ? 1 : Math.max(1, pool_page(bag, pageCapFor(c)));
 
     const res = await search(ctx, c, page, bag.plan, badSet, historySet, null);
     if (!res.ok || !res.items.length) return;
-    const add = dedupeVariants(res.items, cfg.variantDedupe, cfg.artistDedupe);
+    const add = dedupeVariants(res.items, cfg.variantDedupe, cfg.artistCap);
     const have = new Set((bag.items || []).map(it => String(it.uid)));
-    const merged = (bag.items || []).concat(add.filter(it => !have.has(String(it.uid))));
+    const seen = new Set((readJSON(ctx, K.history) || []).map(String));
+    const merged = (bag.items || []).concat(add.filter(it => !have.has(String(it.uid)) && !seen.has(String(it.uid))));
     bag.items = (cfg.weighted ? weightedShuffle(merged, cfg.weightK) : shuffleArr(merged)).slice(0, size);
     bag.plan = res.plan || bag.plan || null;
     bag.sig = sig;
-    writeJSON(ctx, K.bag, bag);
+    writeJSON(ctx, bagKey(cfg), bag);
   } catch (e) { /* 预补货失败不影响本次渲染 */ }
 }
 
@@ -1020,7 +1044,7 @@ function pool_page(bag, cap) {
 
 // 同一个画师常一次上传一整套（草稿/差分/裁切），md5 不同但看起来一样。
 // 这里按「同 pixiv 作品 / 父子变体 / 同画师」三道筛，一袋里每个画师最多留 1 张。
-function dedupeVariants(list, doVariant, doArtist) {
+function dedupeVariants(list, doVariant, artistCap) {
   const srcSeen = {};
   const artistSeen = {};
   const out = [];
@@ -1033,11 +1057,13 @@ function dedupeVariants(list, doVariant, doArtist) {
         srcSeen[it.srcKey] = 1;
       }
     }
-    if (doArtist) {
+    const cap = Number(artistCap) || 0;
+    if (cap > 0) {
       const who = String(it.creator || '');
       if (who) {
-        if (artistSeen[who]) continue;             // 一袋里每个画师最多 1 张
-        artistSeen[who] = 1;
+        const n = artistSeen[who] || 0;
+        if (n >= cap) continue;                   // 一袋里每个画师最多 N 张（Konachan 有人单月上传 400+）
+        artistSeen[who] = n + 1;
       }
     }
     out.push(it);
@@ -1072,14 +1098,14 @@ function shuffleArr(arr) {
 
 async function download(ctx, url, cfg, referer) {
   // 只补裸空格/非 ASCII，不做 decodeURI→encodeURI：
-  // 那一步会把 %28 %29（括号）、%21（!）解成字面量，yande 的图床就认不出文件、307 跳回图片页
+  // 那一步会把 %28 %29（括号）、%21（!）解成字面量，图床就认不出文件、307 跳回图片页
   const safeUrl = String(url || '').trim()
     .replace(/ /g, '%20')
     .replace(/[^\x21-\x7e]+/g, m => encodeURIComponent(m));
   let resp;
   try {
     resp = await ctx.http.get(safeUrl, {
-      headers: { 'Referer': referer || 'https://yande.re/', 'User-Agent': IMG_UA },
+      headers: { 'Referer': referer || 'https://konachan.com/', 'User-Agent': IMG_UA },
       timeout: cfg.timeoutMs
     });
   } catch (e) {
@@ -1230,7 +1256,7 @@ function buildAccessory(ctx, family, cfg) {
     children: [{
       type: 'stack', direction: 'column', alignItems: 'start', gap: 1,
       children: [
-        { type: 'text', text: (cached && cached.dim) || 'yande.re', font: { size: 'caption1', weight: 'semibold' }, maxLines: 1, minScale: 0.7 },
+        { type: 'text', text: (cached && cached.dim) || 'Konachan', font: { size: 'caption1', weight: 'semibold' }, maxLines: 1, minScale: 0.7 },
         { type: 'text', text: (cached && cached.site) || '等待刷新', font: { size: 'caption2' }, opacity: 0.7, maxLines: 1 }
       ]
     }]
@@ -1244,13 +1270,13 @@ function buildError(message, cfg, refreshAfter) {
     backgroundColor: '#1C1C1E',
     padding: 16,
     gap: 8,
-    url: 'https://yande.re/',
+    url: 'https://konachan.com/',
     children: [
       { type: 'image', src: 'sf-symbol:exclamationmark.triangle.fill', color: '#FF9F0A', width: 24, height: 24 },
       { type: 'text', text: '加载失败', font: { size: 'headline', weight: 'bold' }, textColor: '#FFFFFF' },
       { type: 'text', text: message, font: { size: 'caption1' }, textColor: 'rgba(255,255,255,0.6)', maxLines: 3 },
       { type: 'spacer' },
-      { type: 'text', text: '轻点打开 yande.re', font: { size: 'caption2' }, textColor: 'rgba(255,255,255,0.35)', maxLines: 1 }
+      { type: 'text', text: '轻点打开 Konachan', font: { size: 'caption2' }, textColor: 'rgba(255,255,255,0.35)', maxLines: 1 }
     ]
   };
 }
