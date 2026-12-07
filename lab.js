@@ -149,6 +149,8 @@ export default async function (ctx) {
   const lastShow = Number(ctx.storage.get(K.lastShow + family) || 0) || 0;
   const remaining = cooldownMs - (now - lastShow);
   const sig = signature(cfg);
+  cfg.ctr = { trunc: false };      // 本轮搜索是否被 deadline/预算截断过
+  cfg.req = { n: 0 };              // 本轮已经发出的元数据请求数（硬上限，防放宽链连环打）
   const stale = !cached || cached.sig !== sig;
 
   if (cached && cached.dataUri && remaining > 0 && !stale) {
@@ -190,6 +192,7 @@ export default async function (ctx) {
 
   let candidate = null;
   let recycled = false;
+  let sawStale = false;            // 本轮是否「拿到了图但全都看过」（库尽的正面证据）
   let searches = 0;
   let lastError = '';
   let errorStatus = null;
@@ -218,6 +221,7 @@ export default async function (ctx) {
       let pages = 0;
       let shiftedBlock = null;     // 本轮已经 shift 出去的时间块（出错要还回去）
       let searchFailed = false;
+      let staleOnly = 0;           // 连续「返回了图但全都看过」的页数
       const maxPages = bag.exhaustedAt ? 1 : 6;   // 库尽后的重搜只取 1 页（原来读的是局部 cfg.lightRetry，恒为 6）
       while (pages < maxPages && acc.length < cfg.bagSize && searches < 6) {
         try {
@@ -254,7 +258,14 @@ export default async function (ctx) {
           const got = (res.fresh && res.fresh.length) ? res.fresh : (res.items || []);
           const unseen = got.filter(it => !historySet.has(String(it.uid)) && !badSet.has(String(it.uid)));
           const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
-          if (!add.length) continue;      // 这页/这个月没货 → 换下一页（最多 3 页），别直接放弃
+          if (!unseen.length && ((res.stale && res.stale.length) || (got && got.length))) sawStale = true;
+          // 只有「随机取样」才可能反复抽到同一批旧图；热度是顺序翻页，
+          // 某页全看过很正常（下一句就是没看过的），不能因此判定库尽
+          if (isRandomLike(cfg)) staleOnly = unseen.length ? 0 : staleOnly + 1;
+          if (!add.length) {
+            if (isRandomLike(cfg) && staleOnly >= 2) break;   // 连续两页全看过 → 这块基本被挖空了
+            continue;                     // 这页/这个月没货 → 换下一页
+          }
           // 跨页也去重（同一张图两页都可能出现）
           const have = new Set(acc.map(it => String(it.uid)));
           add.forEach(it => { if (!have.has(String(it.uid))) { have.add(String(it.uid)); acc.push(it); } });
@@ -273,10 +284,15 @@ export default async function (ctx) {
         writeJSON(ctx, bagKey(cfg), bag);
         break;
       }
+      // 连续两页都是看过的 → 当作库尽，直接去回放（省掉 4 轮 × 6 页的连环请求）
+      if (!acc.length && staleOnly >= 2) {
+        writeJSON(ctx, bagKey(cfg), bag);
+        break;
+      }
       // 失败但手上已经取到几张 → 继续装袋，别浪费已经花掉的请求
       // 这一块没货（比如块内的图全看过了）→ 先换一块试试，别马上关掉切块
       // （以前直接置 noMonth=true，会永久放弃按月切块，时间分布就散了）
-      if (!acc.length && !searchFailed && cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
+      if (!acc.length && !searchFailed && !truncated(cfg) && cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
         bag.emptyBlocks = (bag.emptyBlocks || 0) + 1;
         if (bag.emptyBlocks >= 3) {
           bag.noMonth = true;            // 连换三块全空 → 改用整个时段兜底
@@ -307,6 +323,9 @@ export default async function (ctx) {
         candidate = next;
       }
       writeJSON(ctx, bagKey(cfg), bag);
+      // 库尽状态下的轻量重搜只允许跑一轮：袋里补回来的都是看过的图，
+      // 被丢弃后袋子又空 → 外层 while 会再补一轮，一次刷新能连发 4 个请求
+      if (bag.exhaustedAt && !candidate) break;
     }
   }
 
@@ -316,7 +335,8 @@ export default async function (ctx) {
     if (it) {
       candidate = it;
       recycled = true;
-      if (!exhaustCd && !lastError) bag.exhaustedAt = now;   // 只有「真查过了没货」才算库尽，断网不算
+      // 断网不算库尽；被预算截断时，只有确实「拿到了图但全看过」才算
+      if (!exhaustCd && !lastError && (!truncated(cfg) || sawStale)) bag.exhaustedAt = now;
       writeJSON(ctx, bagKey(cfg), bag);
     }
   } else if (!recycled) {
@@ -347,6 +367,8 @@ export default async function (ctx) {
     } catch (e) {
       lastError = (e && e.message) || '图片下载失败';
       if (e && (e.status === 429 || e.status === 403)) { errorStatus = e.status; break; }
+      // 预算耗尽：这张图根本没试成，不该被判坏、更不该从袋里再 shift 下一张白烧
+      if (e && e.budget) break;
       if (e && e.transient) {
         // 图床的 307/HTML 多数是暂时的（被风控时会跳回图片页）
         // 先原样重试一次，还不行再换一张；都不算坏图
@@ -447,6 +469,7 @@ const DEADLINE_MS = 18000;
 const META_TIMEOUT_MS = 8000;    // 单次元数据请求
 const IMG_TIMEOUT_MS = 12000;    // 单张图下载
 const SEARCH_BUDGET = 6;         // 单次 search() 的请求上限（原来 16）
+const MAX_REQ_PER_RENDER = 8;    // 单次渲染的元数据请求总上限（放宽链会一层层叠）
 
 // 「权重」档的两个固定值（不暴露成设置项）
 const MATURE_DAYS = 14;   // 成熟期：最近 14 天的投稿不参与，等分数涨完了再判
@@ -667,6 +690,10 @@ function pageCapFor(cfg) {
   return cfg.monthLock ? 14 : 40;   // 只对「热度」（顺序翻页）有意义
 }
 
+function truncated(cfg) {
+  return !!(cfg && cfg.ctr && cfg.ctr.trunc);
+}
+
 function pastDeadline(cfg) {
   return !!(cfg && cfg.deadline) && Date.now() > cfg.deadline;
 }
@@ -849,7 +876,12 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
     const sent = { pd: c.dateFilter ? (c.periodDays || 0) : 0, rl: c.customOn ? 0 : (cfg.customOn ? 1 : 0), tf: tfDropped };
     for (let i = 0; i < hostList.length; i++) {
       const remain = remainingMs(c);
-      if (budget <= 0 || remain <= 1500) return { items: [] };
+      const capped = c.req && c.req.n >= MAX_REQ_PER_RENDER;
+      if (budget <= 0 || remain <= 1500 || capped) {
+        if (c.ctr) c.ctr.trunc = true;       // 不是「没图了」，是没预算了
+        return { items: [] };
+      }
+      if (c.req) c.req.n++;
       budget--;
       const host = hostList[i];
       const cc = Object.assign({}, c, { timeoutOverride: Math.min(c.metaTimeoutMs || META_TIMEOUT_MS, remain - 500) });
@@ -1078,7 +1110,10 @@ async function prefetchBag(ctx, cfg, sig) {
     ctx.storage.set(K.lastPrefetch + cfg.ratioLabel, String(Date.now()));
 
     const res = await search(ctx, c, page, pool.plan, badSet, historySet, null);
-    if (!res.ok || !res.items.length) return;
+    if (!res.ok || !res.items.length) {
+      writeJSON(ctx, bagKey(cfg), bag);   // 块已经 shift 掉了，不写回下次还会重试同一块
+      return;
+    }
     const add = dedupeVariants(res.items, cfg.variantDedupe, cfg.artistCap);
     const have = new Set((bag.items || []).map(it => String(it.uid)));
     const seen = new Set((readJSON(ctx, K.history) || []).map(String));
@@ -1160,7 +1195,7 @@ async function download(ctx, url, cfg, referer) {
   if (left < 1500) {
     const e = new Error('图片下载超时');
     e.status = 0;
-    e.transient = true;
+    e.budget = true;        // 不是这张图的问题，是总预算用完了
     throw e;
   }
   let resp;
