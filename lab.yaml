@@ -13,6 +13,12 @@ env_schema:
     description: "分钟。填 0 = 每次刷新都实时请求新图（想看新图就手动填 0）；>0 = 间隔内直接显示上次那张，不联网。不填时的默认值是 30"
     default_value: "30"
 
+  PIN:
+    name: 锁定当前图
+    description: "打开后保持现在这张图不换（不联网）。关掉恢复正常换图"
+    options: ["true", "false"]
+    default_value: "false"
+
   # ── 分级（s / q / e 三个独立开关，至少留一个）──
   SHOW_S:
     name: 分级 · 全年龄（s）
