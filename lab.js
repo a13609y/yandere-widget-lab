@@ -354,8 +354,12 @@ export default async function (ctx) {
     if (it) {
       candidate = it;
       recycled = true;
-      // 断网不算库尽；被预算截断时，只有确实「拿到了图但全看过」才算
-      if (!exhaustCd && !lastError && (!truncated(cfg) || sawStale)) bag.exhaustedAt = now;
+    }
+    // 断网不算库尽；被预算截断时，只有确实「拿到了图但全看过」才算。
+    // 注意要放在 if (it) 外面：回放池被筛空（没有可轮换的图）时同样要上锁，
+    // 否则每次刷新都会重新跑满一轮请求（实测 12 个/次，永远不上锁）
+    if (!exhaustCd && !lastError && (!truncated(cfg) || sawStale)) {
+      bag.exhaustedAt = now;
       writeJSON(ctx, bagKey(cfg), bag);
     }
   } else if (!recycled) {
@@ -670,8 +674,11 @@ function filterSig(cfg) {
     cfg.tagsJoined, cfg.ratingAllowed.join(''),
     cfg.excludeSeg.join(','), cfg.excludeExact.join(','), cfg.minW,
     cfg.customOn ? 'C' + cfg.tolPct : 'L',          // 画幅容忍度
-    cfg.periodLabel + (cfg.matureAt ? 'M' : ''),     // 时段（用名字，别用按天变的 dateFilter）
-    cfg.sort                                        // 排序（权重档带 14 天成熟期）
+    cfg.periodLabel                                   // 时段（用名字，别用按天变的 dateFilter）
+    // 也不带「成熟期」标记：权重档的「最近 14 天不参与」由 fitsCfg 单独查（cfg.matureAt），
+    // 带进来会让「随机 ↔ 权重」切换时整批历史判成不可回放
+    // 不把 cfg.sort 放进来：排序只影响取图策略（权重档的 14 天成熟期由 fitsCfg 单独查），
+    // 放进来会让「换一次排序」把整批历史判成不可回放
   ].join('|'));
 }
 
@@ -751,6 +758,8 @@ function recycleFromHistory(history, shown, badSet, cached, cfg) {
     // history 是全尺寸共用、换标签也不会清空，所以回放前必须确认这张是
     // 「按当前这套筛选条件」收进来的：否则冷门标签库尽后会轮换出跟 TAGS
     // 毫不相干的图，还会绕过排除项和最小短边。
+    // 当初是「丢掉用户标签」那一档抓来的图，现在用户设了标签就不该回放
+    if (it.meta && it.meta.tf && cfg.tagsJoined) continue;
     if (it.f !== undefined && it.f !== curFilter) continue;
     if (it.rl !== undefined && it.rl !== cfg.ratioLabel) continue;
     // 旧格式条目没有 x（当初是否走放宽档）→ 按粗分档放行，
@@ -787,6 +796,7 @@ function expandShown(uid, raw) {
     rl: raw.l !== undefined ? raw.l : raw.rl,
     f: raw.f,
     x: raw.x,
+    hasPd: raw.p !== undefined,     // 新格式才记了「抓取时的时段」（0 = 不限）
     meta: { pd: raw.p || 0, rl: raw.x ? 1 : 0, tf: raw.g ? 1 : 0 }
   };
 }
@@ -815,11 +825,17 @@ function fitsCfg(it, cfg, ratioLoose) {
   const shortSide = shortSideOf(it);
   if (shortSide && shortSide < cfg.minW) return false;
   if (it.sampleSize && it.sampleSize / 1024 > HARD_LIMIT_KB) return false;
-  // 时段/成熟期：跟着用户当前设置走（回放的图可能来自很久以前换过的时段）
+  // 时段：按「当初抓这张图时的时段」判，而不是当前设置。
+  // 放宽链抓到的是 date:>6年 甚至不限，用当前的「三个月内」去复检会把它们全筛掉，
+  // 库尽后回放池就被清空（这也正是「回放池空 → 不上锁 → 每次刷 12 个请求」的诱因之一）。
+  // meta.pd = 抓取时的时段天数，0 表示「不限」。旧条目没有这个字段，退回当前设置。
   if (cfg.matureAt && it.created && it.created * 1000 > cfg.matureAt) return false;
-  if (cfg.periodDays > 0 && it.created) {
-    const lo = Date.now() - cfg.periodDays * 86400000;
-    if (it.created * 1000 < lo) return false;
+  if (it.created) {
+    const pd = it.hasPd ? (it.meta && it.meta.pd || 0) : (cfg.periodDays || 0);
+    if (pd > 0) {
+      const lo = Date.now() - pd * 86400000;
+      if (it.created * 1000 < lo) return false;
+    }
   }
   return true;
 }
