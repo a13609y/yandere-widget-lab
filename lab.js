@@ -153,6 +153,16 @@ export default async function (ctx) {
   cfg.req = { n: 0 };              // 本轮已经发出的元数据请求数（硬上限，防放宽链连环打）
   const stale = !cached || cached.sig !== sig;
 
+  // 锁定：有缓存就一直显示，不看冷却、不比 sig（改别的设置也不换）、不补货、不联网
+  if (cfg.pin && cached && cached.dataUri) {
+    const uiSig = uiSignature(cfg);
+    if (cached.uiSig !== uiSig) {
+      cached.uiSig = uiSig;
+      writeJSON(ctx, K.cache + family, cached);
+    }
+    return buildWidget(cached, family, cfg, new Date(now + 6 * 3600 * 1000).toISOString());
+  }
+
   if (cached && cached.dataUri && remaining > 0 && !stale) {
     // 这次渲染本来只返回缓存（5ms），顺手把袋子补好，让真正换图那次快一点。
     // 但别每次缓存命中都做：真联网补一次要 0.5~2 秒，会把「秒回」拖成「等一下」。
@@ -623,6 +633,7 @@ function readConfig(env, family) {
     cooldownMin: int('COOLDOWN', 30, 0, 24 * 60),
     maxHistory: 1200,  // 记忆窗口：Konachan 单块（3 个自然月）约 1200 张，够覆盖一整块
     showInfo: bool('SHOW_INFO', false),   // 默认不显示，想看再手动打开
+    pin: bool('PIN', false),              // 锁定当前图：打开后不换图、不联网
     // 洗牌参数由「排序」决定（见 SORT_PRESETS），不再单独暴露成变量
     weighted: sort === 'weight',
     matureAt,
