@@ -160,7 +160,8 @@ export default async function (ctx) {
       cached.uiSig = uiSig;
       writeJSON(ctx, K.cache + family, cached);
     }
-    return buildWidget(cached, family, cfg, new Date(now + 6 * 3600 * 1000).toISOString());
+    // 锁定期间最快 15 分钟醒一次：解锁后下一次刷新就能换图，不用等冷却/6 小时
+    return buildWidget(cached, family, cfg, new Date(now + Math.max(remaining, 15 * 60 * 1000)).toISOString());
   }
 
   if (cached && cached.dataUri && remaining > 0 && !stale) {
