@@ -42,7 +42,7 @@ env_schema:
   # ── 内容 ──
   TAGS:
     name: 内容 · 标签
-    description: "Konachan 只有标签、没有全文搜索；多个标签是「同时满足」，用空格或逗号分隔（blue_sky clouds）。留空 = 随机。中文也行：初音 → hatsune_miku。常见标签：landscape、sky、clouds、hatsune_miku"
+    description: "Konachan 只有标签、没有全文搜索；空格分隔是「全部满足」（blue_sky clouds），逗号分隔是「任意一个」（blue_sky,clouds）；只要用了逗号，整串都按任意一个。留空 = 随机。中文也行：初音 → hatsune_miku。常见标签：landscape、sky、clouds、hatsune_miku"
     default_value: ""
 
   SORT:
