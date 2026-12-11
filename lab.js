@@ -13,13 +13,13 @@
  * 接口：https://konachan.com/post.json?tags=order:random+landscape+rating:s&limit=100
  *   order:random   必须放在标签串最前面，否则不生效
  *   rating:s       全年龄 / rating:q 擦边 / rating:e 工口；用 -rating:e 表示「不含工口」
- *   标签用空格分隔后再整体 encodeURIComponent，表示 AND
+ *   设置里空格分隔 = AND（全部命中）；逗号分隔 = OR（普通标签各加 ~，任意一个命中）
  *
  * 为什么用这个源：sample 图长边 1500px、通常 200~500KB，
  * 不压缩也够清晰、体积也压得住（Wallhaven 只有 432×243 的固定裁切缩略图）
  *
  * ── 环境变量（全部可选）────────────────────────────────────────
- * TAGS        标签，多个用空格/逗号分隔（AND 关系）；留空 = 随机
+ * TAGS        标签：空格分隔 = 全部命中，逗号分隔 = 任意一个；留空 = 随机
  * RATIO_SMALL / MEDIUM / LARGE / XLARGE
  *             每个尺寸单独的画幅：跟随 / 方图 / 横图 / 竖图 / 不限（「跟随」= 用 RATIO_MODE）
  * MIN_W       原图短边下限（像素），低于它直接跳过                   默认 1024
@@ -603,7 +603,11 @@ function readConfig(env, family) {
     return { seg: Array.from(new Set(seg)), exact: Array.from(new Set(exact)) };
   })();
 
-  const rawTags = s('TAGS', '')
+  const tagsInput = s('TAGS', '');
+  // 只要用了逗号（或中文逗号/顿号/竖线），整串就是 OR；完全没逗号时，空格才是 AND。
+  // 这样 "a, b" 里逗号后的空格只是排版，不会把逻辑改回全部命中。
+  const tagsOr = /[,，、|]/.test(tagsInput);
+  const rawTags = tagsInput
     .split(/[\s,，、|]+/)
     .map(x => x.trim())
     .filter(Boolean)
@@ -612,7 +616,9 @@ function readConfig(env, family) {
 
   return {
     tags: rawTags,
-    tagsJoined: rawTags.join(' '),
+    tagsOr,
+    // 保留分隔符：filterSig 才能分清 "a b" 和 "a,b"，换逻辑时袋子/历史回放不会串
+    tagsJoined: rawTags.join(tagsOr ? ',' : ' '),
     sort,
     sortLabel: sort === 'weight' ? '权重' : (sort === 'score' ? '热度' : '随机'),
     periodLabel,
@@ -866,7 +872,15 @@ function buildTagString(cfg, useTags) {
   // 不像 yande.re 那样会退化成 0~3 条，所以不需要换 order:date 绕。
   const orderName = cfg.sort === 'weight' ? 'random' : (cfg.sort || 'random');
   const parts = ['order:' + orderName];   // 必须第一个，否则排序失效
-  if (useTags && cfg.tags.length) parts.push(...cfg.tags);
+  if (useTags && cfg.tags.length) {
+    // Moebooru：普通标签空格分隔是 AND；每个普通标签加 ~ 后是并集（任意一个命中）。
+    // 只排除源码里的元标签，不能见冒号就排除：re:zero... 这类是真实标签。
+    // -排除、已有 ~、通配符也保持原样。
+    const META = /^(?:[qse]$|(?:ratio|unlocked|deleted|ext|user|sub|vote|fav|md5|rating|width|height|mpixels|score|source|id|date|pool|parent|order|change|holds|pending|shown|limit):)/i;
+    const isPlain = t => !/^[~-]/.test(t) && !META.test(t) && t.indexOf('*') < 0;
+    const useOr = cfg.tagsOr && cfg.tags.filter(isPlain).length > 1;
+    parts.push(...cfg.tags.map(t => useOr && isPlain(t) ? '~' + t : t));
+  }
   if (cfg.ratingTag) parts.push(cfg.ratingTag);
   if (cfg.dateFilter) parts.push(cfg.dateFilter);
   return parts.join(' ');
