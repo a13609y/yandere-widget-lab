@@ -28,7 +28,7 @@
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.4-lab';
+const SCRIPT_VER = 'v8.4.3-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
@@ -52,7 +52,8 @@ const K = {
   pool: 'lab_yd_pool_',      // + ratioKey
   history: 'lab_yd_history',
   lastShow: 'lab_yd_lastshow_',  // + family
-  bad: 'lab_yd_bad',
+  retry: 'lab_yd_retry_v842',
+  bad: 'lab_yd_bad_v841',  // 不继承旧版可能由超时/5xx 误写的七天黑名单
   lastPrefetch: 'lab_yd_lastprefetch_',      // + ratioLabel｜上次机会式预补货的时间（10 分钟内不重复补）
   shown: 'lab_yd_shown'      // 最近展示过的图的元数据（回放用）
 };
@@ -145,7 +146,8 @@ export default async function (ctx) {
   }
 
   const cooldownMs = cfg.cooldownMin > 0 ? cfg.cooldownMin * 60000 : 0;
-  const cached = readJSON(ctx, K.cache + family);
+  const storedCache = readJSON(ctx, K.cache + family);
+  const cached = cacheRatingAllowed(storedCache, cfg) ? storedCache : null;
   const lastShow = Number(ctx.storage.get(K.lastShow + family) || 0) || 0;
   const remaining = cooldownMs - (now - lastShow);
   const sig = signature(cfg);
@@ -153,7 +155,7 @@ export default async function (ctx) {
   cfg.req = { n: 0 };              // 本轮已经发出的元数据请求数（硬上限，防放宽链连环打）
   const stale = !cached || cached.sig !== sig;
 
-  // 锁定：有缓存就一直显示，不看冷却、不比 sig（改别的设置也不换）、不补货、不联网
+  // 锁定仅保留当前允许分级的缓存；撤销某分级时立即停止展示对应旧图。
   if (cfg.pin && cached && cached.dataUri) {
     const uiSig = uiSignature(cfg);
     if (cached.uiSig !== uiSig) {
@@ -199,11 +201,21 @@ export default async function (ctx) {
   // 一袋之内绝不重复，袋与袋之间用「允许回放比例」控制重叠。
   let bag = readJSON(ctx, bagKey(cfg)) || {};
   if (bag.sig !== sig || !Array.isArray(bag.items)) bag = { sig, items: [] };
+  // 旧版把局部空样本误记为全库尽；升级时只迁移搜索状态，不清袋子/历史。
+  if (bag.searchRev !== 3) {
+    bag.exhaustedAt = 0;
+    resetSearchBackoff(bag); // v8.4.2 的共享退避来源不明，升级只清退避，不清候选。
+    bag.searchRev = 3;
+    writeJSON(ctx, bagKey(cfg), bag);
+  }
+  const retryState = readRetries(ctx);
+  prepareBag(bag, historySet, badSet, retryState);
+  Object.keys(retryState).forEach(id => { if (retryState[id].nextAt > now) badSet.add(id); });
+  writeJSON(ctx, bagKey(cfg), bag);
   const shown = readJSON(ctx, K.shown) || {};
 
   let candidate = null;
   let recycled = false;
-  let sawStale = false;            // 本轮是否「拿到了图但全都看过」（库尽的正面证据）
   let searches = 0;
   let lastError = '';
   let errorStatus = null;
@@ -214,25 +226,23 @@ export default async function (ctx) {
     if (it) { candidate = it; recycled = true; }
   }
 
-  // ② 库尽冷却期内不重搜：直接按「最久没出现过」轮换。
-  //    以前库尽后每次刷新都会重跑一轮 4 次搜索（约 12~30 个请求）然后原地不动，
-  //    既换了不图又白打请求；现在 6 小时内只轮换、不发请求。
-  const exhaustCd = bag.exhaustedAt && (now - bag.exhaustedAt) < EXHAUST_RECHECK_MS;
+  // 短负缓存只代表暂时没找到，不代表全库穷尽；现有候选始终优先。
+  const exhaustCd = Number(bag.nextSearchAt || 0) > now;
   if (!candidate && exhaustCd) {
     const it = recycleFromHistory(history, shown, badSet, cached, cfg);
     if (it) { candidate = it; recycled = true; }
   }
 
   // ③ 否则从袋里拿一张；袋空就补一袋
-  while (!candidate && !exhaustCd && searches < 4 && !pastDeadline(cfg)) {
+  while (!candidate && (bag.items.length || !exhaustCd) && searches < 4 && !pastDeadline(cfg)) {
     if (!bag.items.length) {
+      if (exhaustCd) break;
       // 一页里常有「批量上传大户」占掉大半（实测 Konachan 一页 100 条里 38 条同一个人），
       // 按画师设了上限之后一页只剩几张 → 多取几页合并，最多 6 页
       let acc = [];
       let pages = 0;
       let shiftedBlock = null;     // 本轮已经 shift 出去的时间块（出错要还回去）
       let searchFailed = false;
-      let staleOnly = 0;           // 连续「返回了图但全都看过」的页数
       // 取「单次 search 的最大值」而不是多页累加：块里只有 3 张图时，
       // 6 页各回 3 条累加成 18 ≥ 12，会把薄块判成厚块
       let rawGot = 0;
@@ -258,17 +268,19 @@ export default async function (ctx) {
           // 所以随机/权重档根本不需要翻页：固定 page=1 就是全块均匀抽样。
           // 以前随机抽页 1..14，块里只有 100 张时 13/14 的请求落在空页上 →
           // 4 次搜索全空就被误判成「库尽」，剩下的图再也取不到。
-          const page = isRandomLike(cfg) ? 1 : Math.max(1, pool.page || 1);
-
-          const res = await search(ctx, c, page, pool.plan, badSet, historySet);
+          const state = searchState(pool, c);
+          const page = isRandomLike(cfg) ? 1 : Math.max(1, state.page || 1);
+          c = Object.assign({}, c, { queryPages: pool.queryPages });
+          const res = await search(ctx, c, page, state.plan, badSet, historySet);
+          if (truncated(cfg) && shiftedBlock) bag.blocks.unshift(shiftedBlock);
           shiftedBlock = null;              // 这一块已经真的查过，不用还
           // 注意：不要因为「全局预算见底」就提前结束翻页 —— 实测热度档唯一图会从
           // 690 掉到 330（顺序翻页本来就要好几页）。超额请求由 call() 里的 req.n 上限挡掉，
           // 代价只是多几次空转，不会多打请求。
           pages++;
           searches++;
-          if (!isRandomLike(cfg)) pool.page = page >= pageCapFor(c) ? 1 : page + 1;
-          if (res.ok) pool.plan = res.plan || null;
+          if (!isRandomLike(cfg) && !truncated(cfg)) state.page = page >= pageCapFor(c) ? 1 : page + 1;
+          if (res.ok) state.plan = res.plan || null;
           pool.sig = sig;
           writeJSON(ctx, poolKey, pool);
 
@@ -276,14 +288,8 @@ export default async function (ctx) {
           rawGot = Math.max(rawGot, res.raw || 0);   // 本次补袋里单次 search 回的最大条数（过滤前）
           const unseen = got.filter(it => !historySet.has(String(it.uid)) && !badSet.has(String(it.uid)));
           const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
-          if (!unseen.length && ((res.stale && res.stale.length) || (got && got.length))) sawStale = true;
-          // 只有「随机取样」才可能反复抽到同一批旧图；热度是顺序翻页，
-          // 某页全看过很正常（下一句就是没看过的），不能因此判定库尽
-          if (isRandomLike(cfg)) staleOnly = unseen.length ? 0 : staleOnly + 1;
-          if (!add.length) {
-            if (isRandomLike(cfg) && staleOnly >= 2) break;   // 连续两页全看过 → 这块基本被挖空了
-            continue;                     // 这页/这个月没货 → 换下一页
-          }
+          // 空响应和随机旧样本都不是全库尽证据；仍要走后续块。
+          if (!add.length) continue;
           // 跨页也去重（同一张图两页都可能出现）
           const have = new Set(acc.map(it => String(it.uid)));
           add.forEach(it => { if (!have.has(String(it.uid))) { have.add(String(it.uid)); acc.push(it); } });
@@ -305,11 +311,6 @@ export default async function (ctx) {
       // 联网失败：这跟「素材太薄」不是一回事，直接收工去走回放，
       // 绝不能顺手把 noMonth 打开（否则断网几次之后切块就永久关了）
       if (searchFailed && !acc.length) {
-        writeJSON(ctx, bagKey(cfg), bag);
-        break;
-      }
-      // 连续两页都是看过的 → 当作库尽，直接去回放（省掉 4 轮 × 6 页的连环请求）
-      if (!acc.length && staleOnly >= 2) {
         writeJSON(ctx, bagKey(cfg), bag);
         break;
       }
@@ -359,21 +360,23 @@ export default async function (ctx) {
     }
   }
 
-  // 搜完还是空（整块都看过了 / 库尽）→ 按「最久没出现过」轮换，并把状态记为库尽
+  if (searches > 0 || lastError) {
+    if (candidate && !recycled) resetSearchBackoff(bag);
+    else deferSearch(bag, errorStatus);
+    writeJSON(ctx, bagKey(cfg), bag);
+  }
+
+  // 搜完仍空 → 仅本轮按「最久没出现过」回放，不据此断言全库尽
   if (!candidate) {
     const it = recycleFromHistory(history, shown, badSet, cached, cfg);
     if (it) {
       candidate = it;
       recycled = true;
     }
-    // 断网不算库尽；被预算截断时，只有确实「拿到了图但全看过」才算。
-    // 注意要放在 if (it) 外面：回放池被筛空（没有可轮换的图）时同样要上锁，
-    // 否则每次刷新都会重新跑满一轮请求（实测 12 个/次，永远不上锁）
-    if (!exhaustCd && !lastError && (!truncated(cfg) || sawStale)) {
-      bag.exhaustedAt = now;
-      writeJSON(ctx, bagKey(cfg), bag);
-    }
+    // 有限页数、随机抽样、降档查询都无法证明全库已遍历。
+    // 保留本轮回放兜底，但不把「没找到」升级成六小时全局冷却。
   } else if (!recycled) {
+    resetSearchBackoff(bag);
     if (bag.exhaustedAt) {                          // 又拿到真正的新图 → 解除库尽状态
       bag.exhaustedAt = 0;
       writeJSON(ctx, bagKey(cfg), bag);             // 不落盘的话下次仍按「库尽」只走 1 页轻量重搜
@@ -390,47 +393,53 @@ export default async function (ctx) {
   // ── 下载（sample 图：1500px 长边、200~500KB）─────────────────
   let img = null;
   let tries = 0;
-  let transientHits = 0;
-  let retriedSame = false;                          // 同一张图是否已经重试过一次
-  // candidate.site 是内部 key（konachan / konachanR18），必须换成真实域名
-  const referer = 'https://' + (SITE_DOMAIN[candidate.site] || 'konachan.com') + '/';
+  let retriedSame = false;
+  const deferred = []; // 临时失败仅推迟到下一轮，不持久拉黑。
   while (!img && candidate && tries < 3 && !pastDeadline(cfg)) {
     tries++;
     try {
+      const referer = 'https://' + (SITE_DOMAIN[candidate.site] || 'konachan.com') + '/';
       img = await download(ctx, candidate.sample || candidate.file, cfg, referer);
     } catch (e) {
       lastError = (e && e.message) || '图片下载失败';
-      if (e && (e.status === 429 || e.status === 403)) { errorStatus = e.status; break; }
-      // 预算耗尽：这张图根本没试成，不该被判坏、更不该从袋里再 shift 下一张白烧
+      if (e && (e.status === 429 || e.status === 403)) {
+        errorStatus = e.status;
+        noteRetry(ctx, candidate.uid, e);
+        break;
+      }
       if (e && e.budget) break;
-      if (e && e.transient) {
-        // 图床的 307/HTML 多数是暂时的（被风控时会跳回图片页）
-        // 先原样重试一次，还不行再换一张；都不算坏图
-        if (!retriedSame) { retriedSame = true; continue; }
-        badSet.add(String(candidate.uid));
-        retriedSame = false;
-        if (++transientHits >= 3) break;
-      } else if (e && e.status === 413) {
-        // 体积超过上限：图的体积不会自己变小，所以也持久跳过。
-        // 只加本轮 badSet 的话，下一轮还会把它完整下一遍再丢（白烧一次下载机会）。
+      const permanent = e && [404, 410, 413].includes(e.status);
+      if (!permanent && !retriedSame && tries < 3) {
+        retriedSame = true;
+        continue;
+      }
+      if (permanent) {
         badSet.add(String(candidate.uid));
         markBad(ctx, candidate.uid);
-        retriedSame = false;
       } else {
-        badSet.add(String(candidate.uid));
-        markBad(ctx, candidate.uid);               // 这张真下不来，7 天内不再试
-        retriedSame = false;                       // 换下一张时它该有完整的一次免费重试
+        noteRetry(ctx, candidate.uid, e);
+        if (!recycled && !historySet.has(String(candidate.uid))) deferred.push(candidate);
       }
-      // 换袋子里下一张（不会再去试这张坏图）
+      const networkWide = !permanent && e && (e.kind === 'transport' || e.status >= 500);
       candidate = null;
-      while (bag.items.length && !candidate) {
+      retriedSame = false;
+      if (networkWide) break; // 图床传输/服务异常只停下载，不改变元数据搜索退避。
+      // 最后一次失败后不再提前取出下一张，避免无下载机会却消耗候选。
+      while (tries < 3 && bag.items.length && !candidate) {
         const next = bag.items.shift();
-        if (next && !badSet.has(String(next.uid)) && !historySet.has(String(next.uid))) candidate = next;
+        if (next && !badSet.has(String(next.uid)) && !historySet.has(String(next.uid))) { candidate = next; recycled = false; }
       }
       writeJSON(ctx, bagKey(cfg), bag);
-      writeJSON(ctx, poolKey, pool);
     }
   }
+  // 包括未进入循环、403/429、预算退出：归还尚未成功展示的候选。
+  if (!img && candidate && !recycled && !historySet.has(String(candidate.uid)) && !badSet.has(String(candidate.uid))) deferred.unshift(candidate);
+  const queuedIds = new Set(bag.items.map(it => String(it.uid)));
+  deferred.forEach(it => {
+    if (!queuedIds.has(String(it.uid))) { bag.items.push(it); queuedIds.add(String(it.uid)); }
+  });
+  prepareBag(bag, historySet, new Set(Object.keys(readBad(ctx))), readRetries(ctx));
+  writeJSON(ctx, bagKey(cfg), bag);
 
   if (!img) {
     const wait = errorStatus === 429 ? 45 : (errorStatus === 403 ? 20 : 10);
@@ -438,6 +447,7 @@ export default async function (ctx) {
     return buildError(lastError || '图片下载失败', cfg, new Date(now + Math.min(wait, 15) * 60000).toISOString());
   }
 
+  clearRetry(ctx, candidate.uid);
   const meta = candidate.meta || { pd: 0, rl: 0, tf: 0 };
   const entry = {
     id: candidate.id,
@@ -703,7 +713,7 @@ function filterSig(cfg) {
 // 注意不能把 dateFilter 放进来：它是「date:>2025-12-08」这种按当天算出来的字符串，
 // 每天 0 点都会变一次 —— 那会让袋子/切块/库尽状态每天重置，缓存也会被判成过期强制换图。
 function signature(cfg) {
-  return [filterSig(cfg), cfg.sort, cfg.periodLabel + (cfg.matureAt ? 'M' : ''),
+  return ['r841', filterSig(cfg), cfg.sort, cfg.periodLabel + (cfg.matureAt ? 'M' : ''),
     cfg.ratioLabel, cfg.customOn ? 'C' + cfg.tolPct : 'L',
     cfg.repeatPct, cfg.bagSize, cfg.monthSlice ? 1 : 0].join('|');
 }
@@ -744,6 +754,68 @@ function dateFilterFor(days, matureAt) {
 // 「随机」和「权重」都是随机取样，取页/翻页策略一致，只是「权重」多一道加权洗牌
 // Konachan 单个 3 个月块实测约 1272 张 rating:s（= 13 页 × 100）。
 // 原来的 5 页只够 500 张，块里 60% 的图永远抽不到 —— 这是「看起来在去重、其实池子只有一半」的主因。
+// 游标 schema 独立于 signature：升级只清搜索进度，不清袋子/历史/图片缓存。
+const CURSOR_SCHEMA = 2;
+const MAX_RANGE_CURSORS = 128;
+const MAX_QUERY_CURSORS = 512;
+
+function logicalRange(cfg) {
+  const df = cfg.dateFilter || '';
+  if (!df) return 'none';
+  const m = df.match(/^date:(\d{4})-(\d{2})-\d{2}\.\.(\d{4})-(\d{2})-\d{2}$/);
+  if (cfg.monthLock && m) {
+    const q = Math.ceil(Number(m[2]) / 3);
+    // 旧 bag 里可能还留着跨自然季度的滑动块，保留精确身份，待消费完自然淘汰。
+    if (m[1] !== m[3] || q !== Math.ceil(Number(m[4]) / 3)) return 'legacy-block:' + df;
+    return m[1] + '-Q' + q + (cfg.matureAt ? ':mature' : ':fresh');
+  }
+  // 非生成的日期表达式保留原义（也便于兼容外部调用）。
+  if (df && !/^date:(?:[<>]\d{4}-\d{2}-\d{2}|\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2})$/.test(df)) return 'literal:' + df;
+  return 'rolling:' + (cfg.periodDays || 0) + (cfg.matureAt ? ':mature' : ':fresh');
+}
+
+function queryCursorKey(host, cfg, useTags) {
+  let tags = buildTagString(cfg, useTags);
+  // 只规范化 buildTagString 最后追加的系统日期项，绝不改用户标签里的 date:、
+  // source:、re:zero 等内容；HTTP 请求仍使用完整的当天日期。
+  if (cfg.dateFilter) tags = tags.slice(0, -(cfg.dateFilter.length + 1));
+  return JSON.stringify(['c2', host, logicalRange(cfg), tags, cfg.bandLo, cfg.bandHi,
+    cfg.minW, !!cfg.customOn, !!(cfg.tags.length && !useTags)]);
+}
+
+// 对象插入顺序即 LRU；命中后移动到末尾，持久化后仍保序。每次访问都裁剪，
+// 而非只在新增时裁剪；非本 schema 的旧键/旧数字页码也会被清掉。
+function trimCursors(map, cap) {
+  Object.keys(map).forEach(k => {
+    if (k.indexOf('["c2",') !== 0 || !map[k] || typeof map[k] !== 'object') delete map[k];
+  });
+  const keys = Object.keys(map);
+  keys.slice(0, Math.max(0, keys.length - cap)).forEach(k => { delete map[k]; });
+}
+
+function touchCursor(map, key, value, cap) {
+  delete map[key];
+  map[key] = value;
+  trimCursors(map, cap);
+  return value;
+}
+
+function searchState(pool, cfg) {
+  if (pool.cursorSchema !== CURSOR_SCHEMA) {
+    pool.ranges = {};
+    pool.queryPages = {};
+    delete pool.page;
+    delete pool.plan;
+    pool.cursorSchema = CURSOR_SCHEMA;
+  }
+  if (!pool.ranges || typeof pool.ranges !== 'object' || Array.isArray(pool.ranges)) pool.ranges = {};
+  if (!pool.queryPages || typeof pool.queryPages !== 'object' || Array.isArray(pool.queryPages)) pool.queryPages = {};
+  trimCursors(pool.ranges, MAX_RANGE_CURSORS);
+  trimCursors(pool.queryPages, MAX_QUERY_CURSORS);
+  const key = queryCursorKey(konachanHostFor(cfg), cfg, true);
+  return touchCursor(pool.ranges, key, pool.ranges[key] || { page: 1, plan: null }, MAX_RANGE_CURSORS);
+}
+
 function pageCapFor(cfg) {
   return cfg.monthLock ? 14 : 40;   // 只对「热度」（顺序翻页）有意义
 }
@@ -849,7 +921,10 @@ function fitsCfg(it, cfg, ratioLoose) {
   // meta.pd = 抓取时的时段天数，0 表示「不限」。旧条目没有这个字段，退回当前设置。
   if (cfg.matureAt && it.created && it.created * 1000 > cfg.matureAt) return false;
   if (it.created) {
-    const pd = it.hasPd ? (it.meta && it.meta.pd || 0) : (cfg.periodDays || 0);
+    let pd = it.hasPd ? (it.meta && it.meta.pd || 0) : effPeriod(cfg);
+    // v8.4 权重短时段实际只有成熟期上限，却误存 p=1/7。
+    // 这些下限与成熟期不可能同时成立，按原查询语义读作不限下限。
+    if (cfg.matureAt && pd > 0 && pd <= MATURE_DAYS) pd = 0;
     if (pd > 0) {
       const lo = Date.now() - pd * 86400000;
       if (it.created * 1000 < lo) return false;
@@ -887,7 +962,8 @@ function buildTagString(cfg, useTags) {
 }
 
 function effPeriod(cfg) {
-  return cfg.dateFilter ? (cfg.periodDays || 0) : 0;
+  // date:<... 只有上限，不可把用户选择的 1/7 天写成实际下限。
+  return cfg.dateFilter && !/^date:</.test(cfg.dateFilter) ? (cfg.periodDays || 0) : 0;
 }
 
 // 严格档位 = 用户设置的原始条件
@@ -937,7 +1013,7 @@ function buildAttempts(cfg, plan) {
   if (cfg.customOn) list.push({ cfg: variantCfg(cfg, Object.assign({}, strict, { rl: 1 })), useTags: withTags, meta: Object.assign({}, strict, { rl: 1 }) });
 
   // 时段阶梯：保住评分
-  if (cfg.dateFilter && !cfg.monthLock) {
+  if (effPeriod(cfg) > 0 && !cfg.monthLock) {
     const days = PERIOD_LADDER.filter(d => d > (cfg.periodDays || 0));
     days.slice(0, 3).forEach(d => {
       list.push({
@@ -971,7 +1047,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
   const call = async (c, useTags, hostList) => {
     // tf = 这次查询是否把用户标签丢了（没有标签时不算丢）
     const tfDropped = (cfg.tags.length > 0 && !useTags) ? 1 : 0;
-    const sent = { pd: c.dateFilter ? (c.periodDays || 0) : 0, rl: c.customOn ? 0 : (cfg.customOn ? 1 : 0), tf: tfDropped };
+    const sent = { pd: effPeriod(c), rl: c.customOn ? 0 : (cfg.customOn ? 1 : 0), tf: tfDropped };
     for (let i = 0; i < hostList.length; i++) {
       const remain = remainingMs(c);
       const capped = c.req && c.req.n >= MAX_REQ_PER_RENDER;
@@ -983,9 +1059,22 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
       budget--;
       const host = hostList[i];
       const cc = Object.assign({}, c, { timeoutOverride: Math.min(c.metaTimeoutMs || META_TIMEOUT_MS, remain - 500) });
-      const url = HOSTS[host] + '?tags=' + encodeURIComponent(buildTagString(cc, useTags)) + '&limit=100&page=' + pg;
+      // 每个实际查询（日期块、标签降档、画幅降档、源）独立游标。
+      // 不把严格档的第 N 页借给另一个日期范围/放宽档。
+      const queryKey = queryCursorKey(host, cc, useTags);
+      const cursors = c.queryPages;
+      let cursor = null;
+      if (cursors && !isRandomLike(c)) {
+        trimCursors(cursors, MAX_QUERY_CURSORS);
+        cursor = touchCursor(cursors, queryKey, cursors[queryKey] || { page: 1 }, MAX_QUERY_CURSORS);
+      }
+      const actualPage = isRandomLike(c) ? 1 : (cursor ? Math.max(1, Math.min(pageCapFor(c), cursor.page | 0)) : pg);
+      const url = HOSTS[host] + '?tags=' + encodeURIComponent(buildTagString(cc, useTags)) + '&limit=100&page=' + actualPage;
       try {
         const data = await fetchJson(ctx, url, cc);
+        // 真空页（不是本地过滤后为空）和页上限都回绕；成功有原始数据才前进。
+        // 网络/HTTP 失败保留原页，不能跳过尚未成功读取的进度。
+        if (cursor) cursor.page = !data.length || actualPage >= pageCapFor(c) ? 1 : actualPage + 1;
         const rawLen = Array.isArray(data) ? data.length : 0;    // 源站回了几条（过滤前）
         if (rawLen > maxRaw) maxRaw = rawLen;
         const items = normalize(data, host, sent)
@@ -1034,22 +1123,33 @@ function remainingMs(cfg) {
 }
 
 async function fetchJson(ctx, url, cfg) {
+  const requestDeadline = Math.min(cfg.deadline || Infinity, Date.now() + (cfg.timeoutOverride || cfg.metaTimeoutMs || META_TIMEOUT_MS));
   let resp;
   try {
-    resp = await ctx.http.get(url, {
+    resp = await readWithinBudget(() => ctx.http.get(url, {
       headers: { 'Accept': 'application/json', 'User-Agent': 'Egern/YandereWidget ' + SCRIPT_VER },
-      timeout: cfg.timeoutOverride || cfg.metaTimeoutMs || META_TIMEOUT_MS
-    });
+      timeout: Math.max(0, requestDeadline - Date.now())
+    }), cfg, requestDeadline);
   } catch (e) {
     const err = new Error('网络不可达 / 超时');
     err.status = 0;
+    err.transient = true;
+    err.budget = remainingMs(cfg) <= 0;
     throw err;
   }
   const st = resp.status || 0;
   if (st === 429) { const e = new Error('请求过于频繁（429）'); e.status = 429; throw e; }
   if (st === 403) { const e = new Error('被拒绝（403），稍后再试'); e.status = 403; throw e; }
   if (st >= 400) { const e = new Error('接口 HTTP ' + st); e.status = st; throw e; }
-  const body = await resp.json().catch(() => null);
+  let body;
+  try {
+    body = await readWithinBudget(() => resp.json(), cfg, requestDeadline);
+  } catch (e) {
+    if (e && (e.budget || e.transient)) throw e;
+    const err = new Error('接口返回异常');
+    err.status = 200;
+    throw err;
+  }
   if (!Array.isArray(body)) { const e = new Error('接口返回异常'); e.status = 200; throw e; }
   return body;
 }
@@ -1149,21 +1249,21 @@ function monthKeys(days) {
   return out;
 }
 
-// 切块 = 3 个连续自然月。原来一个月一块，单月可用只有 200~300 张，
-// 36 个月 × 40 张 ≈ 1440 张就在 30 天内轮完一遍，而池子其实有 3000+ 张 —— 等于只用了一半寿命。
+// 按自然季度切块，与持久化的 YYYY-Qn 身份一致。不能按「当前月往前每三个」
+// 分组，否则每月边界整个历史块都会平移，同一个逻辑键会指向不同查询范围。
 function blockKeys(days) {
-  const months = monthKeys(days);            // 倒序：最近的月份在最前
-  const lo = ymdDaysAgo(Math.max(1, days));  // 时段下限（别让块超出用户选的时段）
-  const hi = ymdDaysAgo(0);                  // 上限 = 今天（月份区间会算到月末，属于未来）
+  const lo = ymdDaysAgo(Math.max(1, days));
+  const hi = ymdDaysAgo(0);
+  const now = new Date();
+  let y = now.getFullYear(), q = Math.floor(now.getMonth() / 3);
   const out = [];
-  for (let i = 0; i < months.length; i += 3) {
-    const chunk = months.slice(i, i + 3);    // [最新, 次新, 最老]
-    const newest = chunk[0], oldest = chunk[chunk.length - 1];
-    const a = monthRange(oldest), b = monthRange(newest);
-    const from = i + 3 >= months.length && a.from < lo ? lo : a.from;   // 最老那一块按时段下限裁
-    const to = b.to > hi ? hi : b.to;
-    if (from > to) continue;
-    out.push({ from, to, label: oldest === newest ? oldest : oldest.slice(2) + '~' + newest.slice(2) });
+  for (let i = 0; i < 134; i++) {
+    const start = y + '-' + String(q * 3 + 1).padStart(2, '0') + '-01';
+    const end = monthRange(y + '-' + String(q * 3 + 3).padStart(2, '0')).to;
+    if (end < lo) break;
+    const from = start < lo ? lo : start, to = end > hi ? hi : end;
+    if (from <= to) out.push({ from, to, label: y + '-Q' + (q + 1) });
+    q--; if (q < 0) { q = 3; y--; }
   }
   return out;
 }
@@ -1181,6 +1281,16 @@ async function prefetchBag(ctx, cfg, sig) {
   try {
     const bag = readJSON(ctx, bagKey(cfg)) || {};
     if (bag.sig !== sig) return;
+    if (bag.searchRev !== 3) {
+      bag.exhaustedAt = 0;
+      resetSearchBackoff(bag);
+      bag.searchRev = 3;
+    }
+    const history = new Set((readJSON(ctx, K.history) || []).map(String));
+    const retries = readRetries(ctx);
+    prepareBag(bag, history, new Set(Object.keys(readBad(ctx))), retries);
+    writeJSON(ctx, bagKey(cfg), bag);
+    if (Number(bag.nextPrefetchAt || 0) > Date.now()) return;
     const size = cfg.bagSize || 50;
     // 只在袋子空了才补（不是「少于一半」）：把离线成本压到最少次数
     if (Array.isArray(bag.items) && bag.items.length > 0) return;
@@ -1189,13 +1299,16 @@ async function prefetchBag(ctx, cfg, sig) {
     if (!isRandomLike(cfg)) return;
 
     const badSet = new Set(Object.keys(readBad(ctx)));
+    Object.keys(retries).forEach(id => { if (retries[id].nextAt > Date.now()) badSet.add(id); });
     const historySet = new Set((readJSON(ctx, K.history) || []).map(String));
     // 轻量模式：最多 1 档 1 页 4 秒 —— 缓存命中那次渲染最多多花 4 秒，通常就是 5 毫秒
     let c = Object.assign({}, cfg, { lightRetry: true, metaTimeoutMs: 4000 });
+    let shiftedBlock = null;
     if (cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
       const blocks = (Array.isArray(bag.blocks) && bag.blocks.length) ? bag.blocks : shuffleArr(blockKeys(cfg.periodDays));
       while (blocks.length && !clipRange(cfg, blocks[0])) blocks.shift();   // 跳过被成熟期吃掉的块
       const blk = blocks.shift();            // 真正用掉这一块（以前只读 blocks[0]，永远补同一块）
+      shiftedBlock = blk;
       const rg = blk ? clipRange(cfg, blk) : null;
       if (rg) {
         c = Object.assign({}, c, { dateFilter: 'date:' + rg.from + '..' + rg.to, monthLock: true });
@@ -1211,10 +1324,21 @@ async function prefetchBag(ctx, cfg, sig) {
     let pool = readJSON(ctx, poolKey) || {};
     if (pool.sig !== sig) pool = { plan: null, sig };   // 换配置（或旧对象没有 sig）后，旧的放宽档位不能再用
 
-    const res = await search(ctx, c, page, pool.plan, badSet, historySet, null);
+    const state = searchState(pool, c);
+    let res;
+    try {
+      res = await search(ctx, c, page, state.plan, badSet, historySet, null);
+    } catch (e) {
+      if (shiftedBlock) bag.blocks.unshift(shiftedBlock);
+      bag.nextPrefetchAt = Date.now() + 5 * 60000;
+      writeJSON(ctx, bagKey(cfg), bag);
+      throw e;
+    }
+    if (truncated(cfg) && shiftedBlock) bag.blocks.unshift(shiftedBlock);
     if (!res.ok || !res.items.length) {
+      bag.nextPrefetchAt = Date.now() + 5 * 60000;
       writeJSON(ctx, bagKey(cfg), bag);   // 块已经 shift 掉了，不写回下次还会重试同一块
-      return;                             // 失败不记时间戳：下次缓存命中还能再试一次
+      return;                             // 轻量失败只暂停预补货五分钟，不影响主搜索
     }
     // 成功才记时间戳（失败也记的话，10 分钟窗口等于白烧）
     ctx.storage.set(K.lastPrefetch + cfg.ratioLabel, String(Date.now()));
@@ -1224,9 +1348,11 @@ async function prefetchBag(ctx, cfg, sig) {
     const merged = (bag.items || []).concat(add.filter(it => !have.has(String(it.uid)) && !seen.has(String(it.uid))));
     bag.items = (cfg.weighted ? weightedShuffle(merged, cfg.weightK) : shuffleArr(merged)).slice(0, size);
     bag.sig = sig;
+    if (bag.items.length) { bag.exhaustedAt = 0; bag.nextPrefetchAt = 0; resetSearchBackoff(bag); } else bag.nextPrefetchAt = Date.now() + 5 * 60000;  // 补到新货，不能继续被旧冷却挡住
+    bag.searchRev = 3;
     writeJSON(ctx, bagKey(cfg), bag);
     if (res.plan !== undefined) {
-      pool.plan = res.plan || null;
+      state.plan = res.plan || null;
       pool.sig = sig;
       writeJSON(ctx, poolKey, pool);
     }
@@ -1296,6 +1422,8 @@ function isWebP(bytes) {
 }
 
 async function download(ctx, url, cfg, referer) {
+  // 给写缓存、历史和构建组件预留 500ms；此边界耗尽也按预算退出。
+  cfg = Object.assign({}, cfg, { deadline: cfg.deadline ? cfg.deadline - 500 : undefined });
   // 只补裸空格/非 ASCII，不做 decodeURI→encodeURI：
   // 那一步会把 %28 %29（括号）、%21（!）解成字面量，图床就认不出文件、307 跳回图片页
   const safeUrl = String(url || '').trim()
@@ -1303,22 +1431,26 @@ async function download(ctx, url, cfg, referer) {
     .replace(/[^\x21-\x7e]+/g, m => encodeURIComponent(m));
   // 按剩余预算裁超时；剩余不足 1.5 秒就别再起请求了（原来用 max(4000, …) 兜底，
   // 剩余预算很少时反而会把总截止时间往后拖）
-  const left = remainingMs(cfg) - 500;
+  const left = remainingMs(cfg);
   if (left < 1500) {
     const e = new Error('图片下载超时');
     e.status = 0;
     e.budget = true;        // 不是这张图的问题，是总预算用完了
     throw e;
   }
+  const requestDeadline = Math.min(cfg.deadline || Infinity, Date.now() + (cfg.dlTimeoutMs || IMG_TIMEOUT_MS));
   let resp;
   try {
-    resp = await ctx.http.get(safeUrl, {
+    resp = await readWithinBudget(() => ctx.http.get(safeUrl, {
       headers: { 'Referer': referer || 'https://konachan.com/', 'User-Agent': IMG_UA },
-      timeout: Math.min(cfg.dlTimeoutMs || IMG_TIMEOUT_MS, left)
-    });
+      timeout: Math.max(0, requestDeadline - Date.now())
+    }), cfg, requestDeadline);
   } catch (e) {
     const err = new Error('图片下载超时');
     err.status = 0;
+    err.transient = true;
+    err.kind = 'transport';
+    err.budget = remainingMs(cfg) <= 0;
     throw err;
   }
   const st = resp.status || 0;
@@ -1349,19 +1481,12 @@ async function download(ctx, url, cfg, referer) {
     let received = 0, over = false;
     try {
       for (;;) {
-        if (pastDeadline(cfg)) {                       // 流读到一半预算没了，别再挂着
-          try { await reader.cancel(); } catch (_) {}
-          const e = new Error('图片下载超时');
-          e.status = 0;
-          e.budget = true;
-          throw e;
-        }
-        const { done, value } = await reader.read();
+        const { done, value } = await readWithinBudget(() => reader.read(), cfg, requestDeadline, () => reader.cancel());
         if (done) break;
         received += value.byteLength;
         if (received > HARD_LIMIT_KB * 1024) {
           over = true;
-          try { await reader.cancel(); } catch (_) {}
+          try { Promise.resolve(reader.cancel()).catch(() => {}); } catch (_) {}
           break;
         }
         chunks.push(value);
@@ -1371,6 +1496,7 @@ async function download(ctx, url, cfg, referer) {
       const err = new Error('图片下载中断');
       err.status = 0;
       err.transient = true;
+    err.kind = 'transport';
       throw err;
     } finally {
       try { reader.releaseLock(); } catch (_) {}
@@ -1385,13 +1511,23 @@ async function download(ctx, url, cfg, referer) {
     for (const ch of chunks) { all.set(ch, off); off += ch.byteLength; }
     buf = all.buffer;
   } else {
-    buf = await resp.arrayBuffer();
+    try {
+      buf = await readWithinBudget(() => resp.arrayBuffer(), cfg, requestDeadline);
+    } catch (e) {
+      if (e && e.budget) throw e;
+      const err = new Error('图片下载中断');
+      err.status = 0;
+      err.transient = true;
+      err.kind = 'transport';
+      throw err;
+    }
   }
   const bytes = new Uint8Array(buf);
   if (bytes[0] === 0x3c) {          // '<' → 被重定向到图片页/风控页，多半是限流，不是这张图坏了
     const e = new Error('图床限流了，稍后重试');
     e.status = 0;
     e.transient = true;
+    e.kind = 'content';
     throw e;
   }
   const looksImage = (bytes[0] === 0xff && bytes[1] === 0xd8)
@@ -1401,7 +1537,8 @@ async function download(ctx, url, cfg, referer) {
   if (bytes.byteLength < 1024) {
     const e = new Error('图片内容异常（响应过短）');
     e.status = 0;
-    e.transient = true;              // 多半是错误页/被截断，重试一次再看
+    e.transient = true;
+    e.kind = 'content';              // 多半是错误页/被截断，重试一次再看
     throw e;
   }
   if (!looksImage) {
@@ -1410,6 +1547,7 @@ async function download(ctx, url, cfg, referer) {
     const e = new Error('图片内容异常');
     e.status = 0;
     e.transient = true;
+    e.kind = 'content';
     throw e;
   }
   if (bytes.byteLength / 1024 > HARD_LIMIT_KB) {
@@ -1438,6 +1576,101 @@ function toBase64(bytes) {
     bin += part;
   }
   return btoa(bin);
+}
+
+// HTTP 响应头和全部响应体共享同一绝对截止时间，不为每个 chunk 重置超时。
+async function readWithinBudget(read, cfg, requestDeadline, cancel) {
+  const ms = Math.min(remainingMs(cfg), requestDeadline - Date.now());
+  const cancelRead = () => {
+    if (cancel) { try { Promise.resolve(cancel()).catch(() => {}); } catch (_) {} }
+  };
+  const timeoutError = () => {
+    const e = new Error('响应体读取超时');
+    e.status = 0;
+    e.transient = true;
+    e.budget = remainingMs(cfg) <= 0;
+    return e;
+  };
+  const checkDeadline = () => {
+    if (remainingMs(cfg) <= 0 || Date.now() >= requestDeadline) {
+      cancelRead();
+      throw timeoutError();
+    }
+  };
+  if (ms <= 0) { cancelRead(); throw timeoutError(); }
+  // 旧运行时没有 timer 时，HTTP 层负责头超时，正文完成后复核同一截止时间。
+  if (typeof setTimeout !== 'function' || typeof clearTimeout !== 'function' || !Number.isFinite(ms)) {
+    const value = await read();
+    checkDeadline();
+    return value;
+  }
+  let timer;
+  try {
+    const value = await Promise.race([
+      Promise.resolve().then(() => { checkDeadline(); return read(); }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          cancelRead();
+          reject(timeoutError());
+        }, Math.max(1, ms));
+      })
+    ]);
+    checkDeadline();
+    return value;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function resetSearchBackoff(bag) {
+  bag.searchMisses = 0;
+  bag.nextSearchAt = 0;
+}
+function deferSearch(bag, status) {
+  // 不叠加同一轮已经设置的退避；五分钟起，最多两小时。
+  if (Number(bag.nextSearchAt || 0) > Date.now()) return;
+  bag.searchMisses = Math.min(6, (Number(bag.searchMisses) || 0) + 1);
+  const base = status === 429 ? 30 : status === 403 ? 20 : 5;
+  bag.nextSearchAt = Date.now() + Math.min(120, base * Math.pow(2, bag.searchMisses - 1)) * 60000;
+}
+function readRetries(ctx) {
+  const raw = readJSON(ctx, K.retry) || {};
+  const out = {};
+  Object.keys(raw).filter(k => raw[k] && Number.isFinite(raw[k].at) && Date.now() - raw[k].at < 7 * 86400000)
+    .sort((a, b) => raw[b].at - raw[a].at).slice(0, 1200).forEach(k => { out[k] = raw[k]; });
+  return out;
+}
+function noteRetry(ctx, uid, error) {
+  const retries = readRetries(ctx), id = String(uid);
+  const count = Math.min(10, ((retries[id] || {}).count || 0) + 1);
+  const status = error && error.status || 0;
+  const base = status === 400 || status === 401 ? 360 : status === 429 ? 30 : status === 403 ? 20 : 5;
+  const delay = Math.min(1440, base * Math.pow(2, count - 1));
+  retries[id] = { count, at: Date.now(), nextAt: Date.now() + delay * 60000, status };
+  const keep = Object.keys(retries).sort((a, b) => retries[b].at - retries[a].at).slice(0, 1200);
+  const bounded = {}; keep.forEach(k => { bounded[k] = retries[k]; });
+  writeJSON(ctx, K.retry, bounded);
+}
+function clearRetry(ctx, uid) {
+  const retries = readRetries(ctx);
+  if (retries[String(uid)]) { delete retries[String(uid)]; writeJSON(ctx, K.retry, retries); }
+}
+function prepareBag(bag, history, bad, retries) {
+  const active = [], waiting = [], seen = new Set();
+  (Array.isArray(bag.items) ? bag.items : []).concat(Array.isArray(bag.waiting) ? bag.waiting : []).forEach(it => {
+    if (!it || !it.uid) return;
+    const id = String(it.uid);
+    if (seen.has(id) || history.has(id) || bad.has(id)) return;
+    seen.add(id);
+    if (retries[id] && retries[id].nextAt > Date.now()) waiting.push(it);
+    else active.push(it);
+  });
+  bag.items = active.slice(0, 100);
+  bag.waiting = waiting.slice(0, 100); // 休眠项不挡预补货，亦不无限增长。
+}
+
+function cacheRatingAllowed(entry, cfg) {
+  return !!(entry && entry.dataUri && cfg.ratingAllowed.includes(entry.rating));
 }
 
 /* ============================ 渲染 ============================ */
@@ -1514,7 +1747,8 @@ function buildAccessory(ctx, family, cfg) {
   // 只加了锁屏组件时，小/中号桌面组件可能是空的 → 四个尺寸的缓存挨个找一遍
   const cached = Object.keys(RATIO_BY_FAMILY)
     .map(f => readJSON(ctx, K.cache + f))
-    .find(c => c && c.dataUri) || null;
+    .filter(c => cacheRatingAllowed(c, cfg))
+    .sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0))[0] || null;
   const has = cached && cached.dataUri;
 
   if (family === 'accessoryCircular') {
