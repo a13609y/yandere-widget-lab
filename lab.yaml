@@ -1,5 +1,5 @@
 name: Konachan 动漫图 · 实验版
-description: 【测试版】v8.4-lab：移除 yande.re，只走 Konachan（.net 全年龄 / .com 含 q·e）；修掉「库尽后冻结在同一张」「随机只抽得到一小片池子」两个问题，记忆窗口加宽到 1200
+description: 【测试版】v8.4.3-lab：拆分预补货与主搜索退避、隔离单图内容异常、恢复下载500ms收尾余量；保留稳定游标和候选冷却、现有设置和默认值
 author: Cuttlefish
 icon: https://raw.githubusercontent.com/a13609y/yandere-widget-lab/main/icon.png
 homepage: https://github.com/a13609y/yandere-widget-lab
@@ -10,12 +10,12 @@ env_schema:
   # ── 换图间隔（最常调，放最上面）──
   COOLDOWN:
     name: 换图间隔（分钟）
-    description: "分钟。填 0 = 每次刷新都实时请求新图（想看新图就手动填 0）；>0 = 间隔内直接显示上次那张，不联网。不填时的默认值是 30"
+    description: "分钟。填 0 = 每次刷新都尝试换图，可使用候选袋，不保证每次重新搜索；>0 = 间隔内显示上次那张，可能进行低频预补货。默认 30；实际刷新由 iOS 调度"
     default_value: "30"
 
   PIN:
     name: 锁定当前图
-    description: "打开后保持现在这张图不换（不联网）。关掉恢复正常换图"
+    description: "打开后保留当前允许分级的图片、不联网。撤销该图分级后立即停止显示旧图；关掉恢复正常换图"
     options: ["true", "false"]
     default_value: "false"
 
