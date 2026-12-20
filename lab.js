@@ -28,7 +28,7 @@
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.5.4-lab';
+const SCRIPT_VER = 'v8.5.6-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
@@ -164,7 +164,7 @@ export default async function (ctx) {
       writeJSON(ctx, K.cache + family, cached);
     }
     // 锁定期间最快 15 分钟醒一次：解锁后下一次刷新就能换图，不用等冷却/6 小时
-    return buildWidget(cached, family, cfg, new Date(now + Math.max(remaining, 15 * 60 * 1000)).toISOString());
+    return buildWidget(cached, family, Object.assign({}, cfg, { cachedView: true }), new Date(now + Math.max(remaining, 15 * 60 * 1000)).toISOString());
   }
 
   if (cached && cached.dataUri && remaining > 0 && !stale) {
@@ -180,9 +180,9 @@ export default async function (ctx) {
     if (cached.uiSig !== uiSig) {
       cached.uiSig = uiSig;
       writeJSON(ctx, K.cache + family, cached);
-      return buildWidget(cached, family, cfg, new Date(now + 60 * 1000).toISOString());
+      return buildWidget(cached, family, Object.assign({}, cfg, { cachedView: true }), new Date(now + 60 * 1000).toISOString());
     }
-    return buildWidget(cached, family, cfg, new Date(now + remaining).toISOString());
+    return buildWidget(cached, family, Object.assign({}, cfg, { cachedView: true }), new Date(now + remaining).toISOString());
   }
 
   // ── 候选池：按画幅分槽 ────────────────────────────────────────
@@ -257,7 +257,7 @@ export default async function (ctx) {
       if (r.added > 0 && oldItems.length) {
         bag.items = mergePopularItems(bag.items, oldItems, cfg.bagSize, seen, badSet);
       }
-      bag.lastRefill = { a: r.added, r: r.requests, s: r.status || 0 };
+      bag.lastRefill = { a: r.added, r: r.requests, s: r.status || 0, k: r.seenBlocked || 0, f: r.filtered || 0 };
       pool.sig = sig;
       writeJSON(ctx, poolKey, pool);
       writeJSON(ctx, bagKey(cfg), bag);
@@ -315,7 +315,9 @@ export default async function (ctx) {
           const got = (res.fresh && res.fresh.length) ? res.fresh : (res.items || []);
           rawGot = Math.max(rawGot, res.raw || 0);   // 本次补袋里单次 search 回的最大条数（过滤前）
           const unseen = got.filter(it => !seen.has(String(it.uid)) && !badSet.has(String(it.uid)));
-          const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
+          // 只收真正没看过的。以前这里会把「全看过」的 stale 图塞进袋子兜底，
+          // 取出时又被 seen 丢掉 → 白占袋子，外层还会再补一轮白烧请求预算；回放交给 recycleFromHistory。
+          const add = unseen;
           // 空响应和随机旧样本都不是全库尽证据；仍要走后续块。
           if (!add.length) continue;
           // 跨页也去重（同一张图两页都可能出现）
@@ -419,7 +421,7 @@ export default async function (ctx) {
 
   if (!candidate) {
     if (cached && cached.dataUri) {
-      return buildWidget(Object.assign({}, cached, { searches }), family, cfg, new Date(now + 10 * 60000).toISOString());
+      return buildWidget(Object.assign({}, cached, { searches }), family, Object.assign({}, cfg, { cachedView: true }), new Date(now + 10 * 60000).toISOString());
     }
     return buildError(lastError || emptyHint(cfg), cfg, new Date(now + 15 * 60000).toISOString());
   }
@@ -477,7 +479,7 @@ export default async function (ctx) {
 
   if (!img) {
     const wait = errorStatus === 429 ? 45 : (errorStatus === 403 ? 20 : 10);
-    if (cached && cached.dataUri) return buildWidget(Object.assign({}, cached, { searches }), family, cfg, new Date(now + wait * 60000).toISOString());
+    if (cached && cached.dataUri) return buildWidget(Object.assign({}, cached, { searches }), family, Object.assign({}, cfg, { cachedView: true }), new Date(now + wait * 60000).toISOString());
     return buildError(lastError || '图片下载失败', cfg, new Date(now + Math.min(wait, 15) * 60000).toISOString());
   }
 
@@ -1242,7 +1244,7 @@ async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
         stalePool.push.apply(stalePool, items);   // 全看过 → 记下来兜底，同时让链继续降档
       } catch (e) {
         lastErr = e;              // 某个源挂了 → 试下一个
-        if (e && e.status === 429) { rateLimited = true; return { items: [] }; }   // 限流了就别再连环请求
+        if (e && (e.status === 429 || e.status === 403)) { rateLimited = true; return { items: [] }; }   // 限流/被拒就别再连环请求（放宽链每档都打只会更糟）
       }
     }
     return { items: [] };
@@ -1474,13 +1476,18 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   // 否则深挖得越深反而越「人气」，逻辑就反了）
   // onlyNew=true（兜底路）：已经在池里的图不再加第二份名次 —— 兜底查询和严格路大量重叠，
   // 再叠加名次会让同一张图因为「被查到的次数多」而虚高，名次就被查询次数污染了。
+  // 诊断计数：本轮返回的图里，多少是被「看过/坏图」挡的（k）、多少是被本地筛选挡的（f）
+  const stats = { k: 0, f: 0 };
+  const counted = new Set();
   const addFrom = (items, path, rankBase, filtCfg, onlyNew) => {
-    let added = 0;
+    let added = 0, fresh = 0;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       const uid = String(it.uid);
-      if (badSet.has(uid) || seen.has(uid)) continue;
-      if (!passesFilter(it, filtCfg)) continue;
+      const first = !counted.has(uid);
+      if (badSet.has(uid) || seen.has(uid)) { if (first) { counted.add(uid); stats.k++; } continue; }
+      if (!passesFilter(it, filtCfg)) { if (first) { counted.add(uid); stats.f++; } continue; }
+      fresh++;   // 本页「合格且没看过」的条数（不管是否已在池里）——低产判定要用它，不能用新增数
       const rank = rankBase + i + 1;
       const cur = cand.get(uid);
       if (!cur) { cand.set(uid, { it, ranks: { [path]: rank } }); added++; continue; }
@@ -1488,7 +1495,7 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
       if (!(path in cur.ranks)) cur.ranks[path] = rank;
       if (metaRank(it.meta) < metaRank(cur.it.meta)) cur.it = it;
     }
-    return added;
+    return { added, fresh };
   };
 
   let requests = 0;
@@ -1528,11 +1535,11 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
     const r = await request(pageUrl(recentExpr, page, true), metaOf(days, 0, 0));
     if (!r) return 0;
     if (r.failed) { st.recent.dead = true; return 0; }
-    const y = addFrom(r.items, 'recent', (page - 1) * 100, cfg);
-    st.recent.yield = y;
+    const rr = addFrom(r.items, 'recent', (page - 1) * 100, cfg);
+    st.recent.yield = rr.fresh;
     st.recent.page = page + 1;
     if (r.raw < 100 || page >= 3) st.recent.dead = true;   // 新图路每次都从 page=1 起，同一次补袋最多翻 3 页
-    return y;
+    return rr.fresh;
   };
   const fetchMature = async () => {
     if (st.mature.dead || stopAll || strictLeft() <= 0 || spent()) return 0;
@@ -1540,7 +1547,10 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
     const r = await request(pageUrl(matureExpr, page, true), metaOf(days, 0, 0));
     if (!r) return 0;
     if (r.failed) { st.mature.dead = true; return 0; }     // 失败保留原页，下次重试同一页（不能跳过没读到的进度）
-    const y = addFrom(r.items, 'mature', (page - 1) * 100, cfg);
+    const rr = addFrom(r.items, 'mature', (page - 1) * 100, cfg);
+    // 低产判定用「本页合格且没看过」的条数（fresh），不是新增到池里的条数：
+    // 否则一页的图大半已被 recent/official 收进池子时，会被误判成「九成看过」而跳页
+    const y = rr.fresh;
     st.mature.yield = y;
     let next;
     if (r.raw < 100) {
@@ -1567,7 +1577,7 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   // 榜的窗口按 index_timestamp（审核时间）算，可能比投稿时间新；再按投稿时间过滤一次，
   // 保证「一天内/一周内」不会漏进更老的图
   const withinPeriod = it => !it.created || !days || it.created * 1000 >= Date.now() - days * 86400000;
-  const addOfficial = items => addFrom((items || []).filter(withinPeriod), 'official', 0, cfg);
+  const addOfficial = items => addFrom((items || []).filter(withinPeriod), 'official', 0, cfg).added;
   const loadOfficial = async () => {
     if (cfg.tags.length) return 0;             // 设了标签就不走这一路（它不认标签，会推无关图）
     const cachedOk = pp.officialHost === host && pp.officialPeriod === officialPeriod
@@ -1596,8 +1606,19 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   if (matureOn && !stopAll) await fetchMature();
   if (!stopAll) await loadOfficial();
 
+  // 去重（同 pixiv 变体 / 同上传者上限）之后的「有效候选数」：
+  // 目标数和兜底判定都得按它算 —— 同上传者占多数时 45 张去重后可能只剩几张（人气档 cap=3）
+  const dedupeCount = () => {
+    const list = Array.from(cand.values()).map(c => {
+      let rrf = 0;
+      Object.keys(c.ranks).forEach(k => { const w = RRF_W[k] || 0; if (w) rrf += w / (RRF_K + c.ranks[k]); });
+      return Object.assign({}, c.it, { rrf });
+    }).sort((a, b) => b.rrf - a.rrf);
+    return dedupeVariants(list, cfg.variantDedupe, cfg.artistCap).length;
+  };
+
   // ── ② 自适应翻页：凑够 POPULAR_TARGET（3×每袋）未看过候选，或严格 6 个请求用完 ──
-  while (cand.size < POPULAR_TARGET && !stopAll && strictLeft() > 0 && !spent()) {
+  while (dedupeCount() < POPULAR_TARGET && !stopAll && strictLeft() > 0 && !spent()) {
     const canM = !st.mature.dead;
     const canR = !st.recent.dead;
     if (!canM && !canR) break;
@@ -1610,12 +1631,15 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   // 每级 1 个请求、凑够即停；兜底只收「池里还没有的图」，不给已在池里的图叠加第二份名次
   const baseRange = matureOn ? matureExpr : recentExpr;
   const steps = [];
+  // 扩时段的下界用 min(14, days)：设「一天内/一周内」时 mature 没启用，
+  // 如果还从 14 天前开始扩，第 2~14 天就永远进不了兜底（日期空洞）
+  const extToDays = Math.min(MATURE_DAYS, days);
   [180, 365].filter(d => d > days).forEach(d => {
-    steps.push({ path: 'ext', expr: popularRangeExpr(d, MATURE_DAYS), meta: metaOf(d, 0, 0), useTags: true, filt: cfg });
+    steps.push({ path: 'ext', expr: popularRangeExpr(d, extToDays), meta: metaOf(d, 0, 0), useTags: true, filt: cfg });
   });
   if (cfg.tags.length) steps.push({ path: 'tf', expr: baseRange, meta: metaOf(days, 0, 1), useTags: false, filt: cfg });
   if (cfg.customOn) steps.push({ path: 'rl', expr: baseRange, meta: metaOf(days, 1, 0), useTags: true, filt: variantCfg(cfg, metaOf(days, 1, 0)) });
-  for (let i = 0; i < steps.length && cand.size < cfg.bagSize && !stopAll && !spent(); i++) {
+  for (let i = 0; i < steps.length && dedupeCount() < cfg.bagSize && !stopAll && !spent(); i++) {
     const s = steps[i];
     const r = await request(pageUrl(s.expr, 1, s.useTags), s.meta);
     if (!r || r.failed) continue;
@@ -1625,6 +1649,9 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   if (!cand.size) {
     out.error = lastErr || new Error('人气档没有取到新图');
     out.status = lastErr && lastErr.status ? lastErr.status : null;
+    out.seenBlocked = stats.k;
+    out.filtered = stats.f;
+    bag.popularSrc = { seenBlocked: stats.k, filtered: stats.f, req: requests };
     return out;
   }
 
@@ -1647,8 +1674,10 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
 
   bag.items = sampled.slice(0, cfg.bagSize);
   bag.popularAt = Date.now();
-  bag.popularSrc = { recent: st.recent.yield, mature: st.mature.yield, official: officialUsed ? 1 : 0, cand: list.length, req: requests };
+  bag.popularSrc = { recent: st.recent.yield, mature: st.mature.yield, official: officialUsed ? 1 : 0, cand: list.length, req: requests, seenBlocked: stats.k, filtered: stats.f };
   out.added = bag.items.length;
+  out.seenBlocked = stats.k;
+  out.filtered = stats.f;
   return out;
 }
 
@@ -1684,6 +1713,9 @@ async function prefetchBag(ctx, cfg, sig) {
     prepareBag(bag, seen, new Set(Object.keys(readBad(ctx))), retries);
     writeJSON(ctx, bagKey(cfg), bag);
     if (Number(bag.nextPrefetchAt || 0) > Date.now()) return;
+    // 主搜索正在 403/429 退避期时不要预补货（否则每 10 分钟仍会发 1 个请求，
+    // 成功还会把主退避清掉 —— 等于绕过了限流退避）
+    if (Number(bag.nextSearchAt || 0) > Date.now()) return;
     const size = cfg.bagSize || 50;
     // 只在袋子空了才补（不是「少于一半」）：把离线成本压到最少次数
     if (Array.isArray(bag.items) && bag.items.length > 0) return;
@@ -1734,9 +1766,12 @@ async function prefetchBag(ctx, cfg, sig) {
     }
     // 成功才记时间戳（失败也记的话，10 分钟窗口等于白烧）
     ctx.storage.set(K.lastPrefetch + cfg.ratioLabel, String(Date.now()));
-    const add = dedupeVariants(res.items, cfg.variantDedupe, cfg.artistCap);
+    // 先剔看过/坏图再去重：否则同上传者上限会被「已经看过的图」占掉名额
+    const add = dedupeVariants(
+      res.items.filter(it => !seen.has(String(it.uid)) && !badSet.has(String(it.uid))),
+      cfg.variantDedupe, cfg.artistCap);
     const have = new Set((bag.items || []).map(it => String(it.uid)));
-    const merged = (bag.items || []).concat(add.filter(it => !have.has(String(it.uid)) && !seen.has(String(it.uid))));
+    const merged = (bag.items || []).concat(add.filter(it => !have.has(String(it.uid))));
     bag.items = (cfg.weighted ? weightedShuffle(merged, cfg.weightK) : shuffleArr(merged)).slice(0, size);
     bag.sig = sig;
     if (bag.items.length) { bag.exhaustedAt = 0; bag.nextPrefetchAt = 0; resetSearchBackoff(bag); } else bag.nextPrefetchAt = Date.now() + 5 * 60000;  // 补到新货，不能继续被旧冷却挡住
@@ -2098,15 +2133,21 @@ function buildWidget(entry, family, cfg, refreshAfter) {
     });
     // 第二行：诊断（回放/搜索次数/袋余量/落空次数/退避剩余/上次补袋/放宽标记/标签）
     // 放第二行才不会被第一行挤到屏幕外看不到
+    // 缓存命中 / PIN / 失败回退时显示的是上一轮存的图，dbg 也是上一轮的 →
+    // 别把旧状态当成本轮状态显示（会误判「退 0m 却还在回放」「袋有货还回放」），标明「缓存」即可
+    let dbg2 = cfg.cachedView
+      ? `缓存(上次) ${entry.searches}搜`
+      : `${entry.recycled ? '回放 ' : ''}${entry.searches}搜`
+        + (entry.dbg ? ` 袋${entry.dbg.bag} 错${entry.dbg.misses} 退${entry.dbg.waitMin}m`
+          + (entry.dbg.refill ? ` 补${entry.dbg.refill.a}/${entry.dbg.refill.r}${entry.dbg.refill.s ? '!' + entry.dbg.refill.s : ''}`
+            + (entry.dbg.refill.k !== undefined ? ` 看${entry.dbg.refill.k}筛${entry.dbg.refill.f}` : '') : '')
+          + (entry.dbg.ms ? ` ${(entry.dbg.ms / 1000).toFixed(1)}s` : '') : '');
+    dbg2 += (entry.cacheFailed ? ' 缓存写入失败' : '')
+      + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
+      + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''}`;
     lines.push({
       type: 'text',
-      text: `${entry.recycled ? '回放 ' : ''}${entry.searches}搜`
-        + (entry.dbg ? ` 袋${entry.dbg.bag} 错${entry.dbg.misses} 退${entry.dbg.waitMin}m`
-          + (entry.dbg.refill ? ` 补${entry.dbg.refill.a}/${entry.dbg.refill.r}${entry.dbg.refill.s ? '!' + entry.dbg.refill.s : ''}` : '')
-          + (entry.dbg.ms ? ` ${(entry.dbg.ms / 1000).toFixed(1)}s` : '') : '')
-        + (entry.cacheFailed ? ' 缓存写入失败' : '')
-        + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
-        + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''}`,
+      text: dbg2,
       font: { size: 'caption2' },
       textColor: 'rgba(255,255,255,0.55)',
       maxLines: 2,
@@ -2155,19 +2196,20 @@ function buildAccessory(ctx, family, cfg) {
     .sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0))[0] || null;
   const has = cached && cached.dataUri;
 
+  const accRefresh = nextIso(15);   // 锁屏组件自己也要给刷新时间，否则某些场景会一直停在旧图
   if (family === 'accessoryCircular') {
     if (has) {
       return {
-        type: 'widget', padding: 0,
+        type: 'widget', padding: 0, refreshAfter: accRefresh,
         ...(cached.page ? { url: cached.page } : {}),
         children: [{ type: 'image', src: cached.dataUri, resizeMode: 'cover', width: 60, height: 60, borderRadius: 'auto' }]
       };
     }
-    return { type: 'widget', children: [{ type: 'image', src: 'sf-symbol:photo.artframe', width: 28, height: 28 }] };
+    return { type: 'widget', refreshAfter: accRefresh, children: [{ type: 'image', src: 'sf-symbol:photo.artframe', width: 28, height: 28 }] };
   }
 
   return {
-    type: 'widget', padding: 0,
+    type: 'widget', padding: 0, refreshAfter: accRefresh,
     ...(cached && cached.page ? { url: cached.page } : {}),
     children: [{
       type: 'stack', direction: 'column', alignItems: 'start', gap: 1,
