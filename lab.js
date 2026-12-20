@@ -28,7 +28,7 @@
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.4.3-lab';
+const SCRIPT_VER = 'v8.5-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
@@ -55,7 +55,8 @@ const K = {
   retry: 'lab_yd_retry_v842',
   bad: 'lab_yd_bad_v841',  // 不继承旧版可能由超时/5xx 误写的七天黑名单
   lastPrefetch: 'lab_yd_lastprefetch_',      // + ratioLabel｜上次机会式预补货的时间（10 分钟内不重复补）
-  shown: 'lab_yd_shown'      // 最近展示过的图的元数据（回放用）
+  shown: 'lab_yd_shown',     // 最近展示过的图的元数据（回放用）
+  seen: 'lab_yd_seen_v1'     // 看过集合（短哈希定长拼接串）；只回答「看过没有」，与 history/shown 职责分开
 };
 
 // Konachan 的标签全是英文（罗马字），中文直接查是 0 条。
@@ -192,7 +193,9 @@ export default async function (ctx) {
 
   let history = readJSON(ctx, K.history);
   if (!Array.isArray(history)) history = [];
-  const historySet = new Set(history.map(String));   // 存的是 uid（md5）
+  const shown = readJSON(ctx, K.shown) || {};
+  // 看过集合：lab_yd_seen_v1（短哈希）与 history/shown 取并集播种；只回答「看过没有」
+  const seen = loadSeen(ctx, history, shown);
 
   const badSet = new Set(Object.keys(readBad(ctx)));
 
@@ -209,14 +212,14 @@ export default async function (ctx) {
     writeJSON(ctx, bagKey(cfg), bag);
   }
   const retryState = readRetries(ctx);
-  prepareBag(bag, historySet, badSet, retryState);
+  prepareBag(bag, seen, badSet, retryState);
   Object.keys(retryState).forEach(id => { if (retryState[id].nextAt > now) badSet.add(id); });
   writeJSON(ctx, bagKey(cfg), bag);
-  const shown = readJSON(ctx, K.shown) || {};
 
   let candidate = null;
   let recycled = false;
   let searches = 0;
+  let refillEmpty = false;      // 人气档补袋零候选/失败：不能因为旧袋还有货就当成搜索成功
   let lastError = '';
   let errorStatus = null;
 
@@ -235,6 +238,21 @@ export default async function (ctx) {
 
   // ③ 否则从袋里拿一张；袋空就补一袋
   while (!candidate && (bag.items.length || !exhaustCd) && searches < 4 && !pastDeadline(cfg)) {
+    // 「人气」档：三路候选 + RRF 融合单独补袋（不走下面的季度切块翻页循环）。
+    // 袋里还有货但放满 12 小时 → 先试着换一批新的；退避期内不换，保留旧袋继续发。
+    const popularStale = cfg.sort === 'popular' && bag.items.length > 0
+      && (!bag.popularAt || now - Number(bag.popularAt) > POPULAR_TTL_MS);
+    if (cfg.sort === 'popular' && (!bag.items.length || (popularStale && !exhaustCd))) {
+      if (exhaustCd && !bag.items.length) break;
+      const r = await refillPopularBag(ctx, cfg, bag, pool, seen, badSet);
+      searches += r.requests;
+      if (r.error) { lastError = (r.error && r.error.message) || '搜索失败'; errorStatus = r.status || null; }
+      if (!r.added) refillEmpty = r.requests > 0 || !!r.error;
+      pool.sig = sig;
+      writeJSON(ctx, poolKey, pool);
+      writeJSON(ctx, bagKey(cfg), bag);
+      if (!bag.items.length) break;
+    }
     if (!bag.items.length) {
       if (exhaustCd) break;
       // 一页里常有「批量上传大户」占掉大半（实测 Konachan 一页 100 条里 38 条同一个人），
@@ -271,7 +289,7 @@ export default async function (ctx) {
           const state = searchState(pool, c);
           const page = isRandomLike(cfg) ? 1 : Math.max(1, state.page || 1);
           c = Object.assign({}, c, { queryPages: pool.queryPages });
-          const res = await search(ctx, c, page, state.plan, badSet, historySet);
+          const res = await search(ctx, c, page, state.plan, badSet, seen);
           if (truncated(cfg) && shiftedBlock) bag.blocks.unshift(shiftedBlock);
           shiftedBlock = null;              // 这一块已经真的查过，不用还
           // 注意：不要因为「全局预算见底」就提前结束翻页 —— 实测热度档唯一图会从
@@ -286,7 +304,7 @@ export default async function (ctx) {
 
           const got = (res.fresh && res.fresh.length) ? res.fresh : (res.items || []);
           rawGot = Math.max(rawGot, res.raw || 0);   // 本次补袋里单次 search 回的最大条数（过滤前）
-          const unseen = got.filter(it => !historySet.has(String(it.uid)) && !badSet.has(String(it.uid)));
+          const unseen = got.filter(it => !seen.has(String(it.uid)) && !badSet.has(String(it.uid)));
           const add = unseen.length ? unseen : (res.stale || []).filter(it => !badSet.has(String(it.uid))).slice(0, 3);
           // 空响应和随机旧样本都不是全库尽证据；仍要走后续块。
           if (!add.length) continue;
@@ -350,18 +368,21 @@ export default async function (ctx) {
         if (!next) continue;
         const nextId = String(next.uid);
         if (badSet.has(nextId)) continue;
-        if (historySet.has(nextId)) continue;      // 看过的直接扔，不再留作兜底
+        if (seen.has(nextId)) continue;      // 看过的直接扔，不再留作兜底
         candidate = next;
       }
       writeJSON(ctx, bagKey(cfg), bag);
       // 库尽状态下的轻量重搜只允许跑一轮：袋里补回来的都是看过的图，
       // 被丢弃后袋子又空 → 外层 while 会再补一轮，一次刷新能连发 4 个请求
       if (bag.exhaustedAt && !candidate) break;
+      // 人气档刚补的一袋若在取出时全被判过/判坏（极端情况），也不要再补一次
+      if (cfg.sort === 'popular' && !candidate) break;
     }
   }
 
   if (searches > 0 || lastError) {
-    if (candidate && !recycled) resetSearchBackoff(bag);
+    // 人气补袋零候选/失败时即便旧袋还有货，也不算搜索成功 → 照样进短退避
+    if (candidate && !recycled && !refillEmpty) resetSearchBackoff(bag);
     else deferSearch(bag, errorStatus);
     writeJSON(ctx, bagKey(cfg), bag);
   }
@@ -375,7 +396,7 @@ export default async function (ctx) {
     }
     // 有限页数、随机抽样、降档查询都无法证明全库已遍历。
     // 保留本轮回放兜底，但不把「没找到」升级成六小时全局冷却。
-  } else if (!recycled) {
+  } else if (!recycled && !refillEmpty) {
     resetSearchBackoff(bag);
     if (bag.exhaustedAt) {                          // 又拿到真正的新图 → 解除库尽状态
       bag.exhaustedAt = 0;
@@ -418,7 +439,7 @@ export default async function (ctx) {
         markBad(ctx, candidate.uid);
       } else {
         noteRetry(ctx, candidate.uid, e);
-        if (!recycled && !historySet.has(String(candidate.uid))) deferred.push(candidate);
+        if (!recycled && !seen.has(String(candidate.uid))) deferred.push(candidate);
       }
       const networkWide = !permanent && e && (e.kind === 'transport' || e.status >= 500);
       candidate = null;
@@ -427,18 +448,18 @@ export default async function (ctx) {
       // 最后一次失败后不再提前取出下一张，避免无下载机会却消耗候选。
       while (tries < 3 && bag.items.length && !candidate) {
         const next = bag.items.shift();
-        if (next && !badSet.has(String(next.uid)) && !historySet.has(String(next.uid))) { candidate = next; recycled = false; }
+        if (next && !badSet.has(String(next.uid)) && !seen.has(String(next.uid))) { candidate = next; recycled = false; }
       }
       writeJSON(ctx, bagKey(cfg), bag);
     }
   }
   // 包括未进入循环、403/429、预算退出：归还尚未成功展示的候选。
-  if (!img && candidate && !recycled && !historySet.has(String(candidate.uid)) && !badSet.has(String(candidate.uid))) deferred.unshift(candidate);
+  if (!img && candidate && !recycled && !seen.has(String(candidate.uid)) && !badSet.has(String(candidate.uid))) deferred.unshift(candidate);
   const queuedIds = new Set(bag.items.map(it => String(it.uid)));
   deferred.forEach(it => {
     if (!queuedIds.has(String(it.uid))) { bag.items.push(it); queuedIds.add(String(it.uid)); }
   });
-  prepareBag(bag, historySet, new Set(Object.keys(readBad(ctx))), readRetries(ctx));
+  prepareBag(bag, seen, new Set(Object.keys(readBad(ctx))), readRetries(ctx));
   writeJSON(ctx, bagKey(cfg), bag);
 
   if (!img) {
@@ -482,7 +503,8 @@ export default async function (ctx) {
   writeJSON(ctx, K.history, history);
   // 记住最近展示过的图（只留元数据，不含 base64），供「回放」用
   // 回放只需要「能重新下载的一张图」：sample 地址 + 尺寸 + 分级 + 画幅标签。
-  // 键就是 uid，所以不用再存一遍；1200 条实测约 127KB。
+  // 键就是 uid，所以不用再存一遍。实测单条约 345 字节（sample 文件名里带整串标签），
+  // 2000 条约 674KB。
   shown[String(candidate.uid)] = {
     s: candidate.sample, w: candidate.sampleW, h: candidate.sampleH, m: shortSideOf(candidate),
     i: candidate.id, r: candidate.rating, l: cfg.ratioLabel, f: filterSig(cfg),
@@ -498,6 +520,10 @@ export default async function (ctx) {
   const keepShown = {};
   history.forEach(id => { const k = String(id); if (shown[k]) keepShown[k] = shown[k]; });
   writeJSON(ctx, K.shown, keepShown);
+  // 看过集合最后写：history/shown 先落盘，中途崩溃也能靠并集播种补回来；
+  // 回放旧图也要把它移到 seen 末尾（否则反复回放的图会在头部被裁掉、之后又被当新图抓回来）
+  seen.mark(candidate.uid);
+  seen.save();
   ctx.storage.set(K.lastShow + family, String(now));
 
   return buildWidget(entry, family, cfg, nextIso(cfg.cooldownMin > 0 ? cfg.cooldownMin : 15));
@@ -506,14 +532,30 @@ export default async function (ctx) {
 /* ============================ 配置 ============================ */
 
 // 洗牌参数不再暴露成变量：按「排序」自动套用一套预设
-//   随机 = 大袋子、按月切块、不回放
-//   热度 = 小袋子、按月切块、10% 回放（榜单走完一定会回头）
-//   权重 = 大袋子、按月切块、按分数加权洗牌、不回放 + 14 天成熟期
+//   随机 = 大袋子、按季度切块、不回放
+//   权重 = 大袋子、按季度切块、按分数加权洗牌、不回放 + 14 天成熟期
+//   人气 = 小袋子、不分块：近 14 天 + 15~180 天 + 官方周榜三路候选，RRF 名次融合后加权抽样
 const SORT_PRESETS = {
-  random: { bagSize: 50, monthSlice: true,  variantDedupe: true, artistCap: 8, repeatPct: 0 },
-  score:  { bagSize: 30, monthSlice: true,  variantDedupe: true, artistCap: 6, repeatPct: 10 },
-  weight: { bagSize: 40, monthSlice: true,  variantDedupe: true, artistCap: 8, repeatPct: 0 }
+  random:  { bagSize: 50, monthSlice: true,  variantDedupe: true, artistCap: 8, repeatPct: 0 },
+  weight:  { bagSize: 40, monthSlice: true,  variantDedupe: true, artistCap: 8, repeatPct: 0 },
+  popular: { bagSize: 15, monthSlice: false, variantDedupe: true, artistCap: 3, repeatPct: 5 }
 };
+
+// 记忆窗口与看过集合。实测 shown 单条约 345 字节（sample 文件名带整串标签）、
+// history 单条 uid 约 36 字节、seen 每条 16 字符 → 2000 shown ≈ 674KB、2000 history ≈ 70KB、
+// 10000 seen ≈ 156KB。seen 用 16 位短哈希换记忆长度：1 万条约等于 200 天（一天 48 张）。
+const MAX_HISTORY = 2000;
+const MAX_SEEN = 10000;
+
+// 人气档：袋子保质期（榜单一隔夜就旧了）；官方周榜缓存；严格档请求上限；目标候选数（= 3 × 每袋 15）
+const POPULAR_TTL_MS = 12 * 3600 * 1000;
+const POPULAR_OFFICIAL_TTL_MS = 6 * 3600 * 1000;
+const POPULAR_STRICT_REQ = 6;
+const POPULAR_TARGET = 45;
+const POPULAR_MATURE_PAGE_CAP = 40;
+const RRF_K = 60;
+// RRF 各路权重：近 14 天最高（保证新近热门优先），成熟路次之（质量下限和供给），官方榜只作加成
+const RRF_W = { recent: 1.0, mature: 0.8, official: 0.7, ext: 0.6, tf: 0.8, rl: 0.8 };
 
 // 库尽后的重搜冷却：期间只按历史轮换，不再向源站要数据
 const EXHAUST_RECHECK_MS = 6 * 3600 * 1000;
@@ -582,9 +624,12 @@ function readConfig(env, family) {
     return [ideal * (1 - tolPct / 100), ideal * (1 + tolPct / 100)];
   })();
 
-  const sortLabel = s('SORT', '随机');
-  // 「最新」已去掉；老用户 env 里存着「最新」的话，落到「权重」（同样是“跳过刚发的、等分数涨完”的思路）
-  const sort = /权重|weight|最新|date/i.test(sortLabel) ? 'weight' : (/热度|score/i.test(sortLabel) ? 'score' : 'random');
+  const sortLabel = s('SORT', '权重');
+  // 老用户 env 里存的旧值也要接住：「热度」并入「人气」（同样是“看榜单”的诉求），
+  // 「最新」继续落「权重」（跳过刚发的、等分数涨完）。
+  // 顺序不能反：/人气|popular|热度|score/ 先匹配，其余才看权重。
+  const sort = /人气|popular|热度|score/i.test(sortLabel) ? 'popular'
+    : (/权重|weight|最新|date/i.test(sortLabel) ? 'weight' : 'random');
   const preset = SORT_PRESETS[sort] || SORT_PRESETS.random;
 
   // 时段：Konachan 支持 date:>YYYY-MM-DD、date:A..B、date:<YYYY-MM-DD
@@ -593,9 +638,12 @@ function readConfig(env, family) {
     '一天内': 1, '一周内': 7, '一个月内': 30, '三个月内': 90,
     '半年内': 180, '一年内': 365, '两年内': 730, '三年内': 1095, '六年内': 2190
   }[periodLabel] || 0;
+  // 人气档：有效时段上限 180 天（PERIOD 选更长也只取近半年；选更短就按所选）
+  const popularPeriodDays = sort === 'popular' ? Math.min(periodDays || 180, 180) : 0;
   // 成熟期（只在「权重」档启用）：最近 14 天的投稿分数还没涨完，先不参与评选
   const matureAt = sort === 'weight' ? Date.now() - MATURE_DAYS * 86400000 : 0;
-  const dateFilter = dateFilterFor(periodDays, matureAt);
+  // 人气档的三路查询各自拼日期（recent / mature / 官方榜），这里不再生成单一 dateFilter
+  const dateFilter = sort === 'popular' ? '' : dateFilterFor(periodDays, matureAt);
 
   // 排除标签：开关命中的 + 手填的
   const exclude = (() => {
@@ -630,9 +678,10 @@ function readConfig(env, family) {
     // 保留分隔符：filterSig 才能分清 "a b" 和 "a,b"，换逻辑时袋子/历史回放不会串
     tagsJoined: rawTags.join(tagsOr ? ',' : ' '),
     sort,
-    sortLabel: sort === 'weight' ? '权重' : (sort === 'score' ? '热度' : '随机'),
+    sortLabel: sort === 'popular' ? '人气' : (sort === 'weight' ? '权重' : '随机'),
     periodLabel,
     periodDays,
+    popularPeriodDays,
     dateFilter,
     excludeSeg: exclude.seg,
     excludeExact: exclude.exact,
@@ -648,7 +697,7 @@ function readConfig(env, family) {
     ratingAllowed: allowed,
     minW: int('MIN_W', 1024, 200, 4000),
     cooldownMin: int('COOLDOWN', 30, 0, 24 * 60),
-    maxHistory: 1200,  // 记忆窗口：Konachan 单块（3 个自然月）约 1200 张，够覆盖一整块
+    maxHistory: MAX_HISTORY,  // 记忆/回放窗口（去重靠 seen 集合，这里只管回放池深度）
     showInfo: bool('SHOW_INFO', false),   // 默认不显示，想看再手动打开
     pin: bool('PIN', false),              // 锁定当前图：打开后不换图、不联网
     // 洗牌参数由「排序」决定（见 SORT_PRESETS），不再单独暴露成变量
@@ -694,6 +743,82 @@ function hash32(str) {
     h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
   }
   return h.toString(36);
+}
+
+// 同上的 32 位定长十六进制版本（带种子），给非 md5 的 uid 做短哈希用
+function hash32Hex(str, seed) {
+  let h = (seed >>> 0) || 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i) & 0xff;
+    h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+  }
+  return ('0000000' + (h >>> 0).toString(16)).slice(-8);
+}
+
+// 看过集合的键：固定 16 位十六进制。
+//   uid = m<32位md5> → 取 md5 前 16 位（与 uid 一一对应、可复算，2 万条内碰撞概率可忽略）
+//   其它 uid（i<host>_<id>）→ 两路不同种子的 FNV-1a 拼 16 位
+function seenKey(uid) {
+  const s = String(uid || '');
+  if (/^m[0-9a-f]{32}$/i.test(s)) return s.slice(1, 17).toLowerCase();
+  return hash32Hex(s, 0x811c9dc5) + hash32Hex(s, 0x9e3779b9);
+}
+
+// 看过集合：lab_yd_seen_v1 = { v:1, s:"<16位哈希定长拼接>" }，顺序即 FIFO（越靠前越早看过）。
+// 只回答「看过没有」；回放哪张仍由 history/shown 决定，两者职责不混。
+// 加载时与 history + shown 取并集播种：换键、写失败、被清、退回旧版期间看过的图都能补回来。
+function loadSeen(ctx, history, shown) {
+  const st = { ids: [], set: new Set(), hist: new Set(), dirty: false };
+  const raw = readJSON(ctx, K.seen);
+  const okKey = /^[0-9a-f]{16}$/;
+  if (raw && raw.v === 1 && typeof raw.s === 'string' && raw.s.length % 16 === 0) {
+    for (let i = 0; i < raw.s.length; i += 16) {
+      const seg = raw.s.slice(i, i + 16);
+      if (okKey.test(seg) && !st.set.has(seg)) { st.set.add(seg); st.ids.push(seg); }
+      else st.dirty = true;               // 损坏/重复片段丢弃，不把整个集合判废
+    }
+  } else if (raw) st.dirty = true;         // 解析失败/版本不对 → 当空集合，从 history+shown 重建
+
+  const seed = u => {
+    const s = String(u);
+    if (st.hist.has(s)) return;
+    st.hist.add(s);
+    const k = seenKey(s);
+    if (!st.set.has(k)) { st.set.add(k); st.ids.push(k); st.dirty = true; }
+  };
+  (Array.isArray(history) ? history : []).forEach(seed);
+  if (shown && typeof shown === 'object') Object.keys(shown).forEach(seed);
+
+  if (st.ids.length > MAX_SEEN) {
+    st.ids = st.ids.slice(st.ids.length - MAX_SEEN);
+    st.set = new Set(st.ids);
+    st.dirty = true;
+  }
+  st.has = uid => {
+    const s = String(uid);
+    return st.hist.has(s) || st.set.has(seenKey(s));
+  };
+  // 显示成功后调用：把这张移到末尾（FIFO），并裁剪到上限
+  st.mark = uid => {
+    const k = seenKey(uid);
+    const i = st.ids.indexOf(k);
+    if (i >= 0) st.ids.splice(i, 1);
+    st.ids.push(k);
+    st.set.add(k);
+    while (st.ids.length > MAX_SEEN) {
+      const old = st.ids.shift();
+      if (old !== k) st.set.delete(old);
+    }
+    st.dirty = true;
+  };
+  st.save = () => {
+    if (!st.dirty) return true;
+    const okw = writeJSON(ctx, K.seen, { v: 1, s: st.ids.join('') });
+    if (okw) st.dirty = false;             // 写失败保留 dirty，本轮内存集合照常可用
+    return okw;
+  };
+  if (st.dirty) st.save();                 // 播种/修复/裁剪后立刻写回
+  return st;
 }
 
 // 「筛选条件」指纹：标签、分级、排除项、最小短边。回放旧图前用它判断配不配。
@@ -817,7 +942,7 @@ function searchState(pool, cfg) {
 }
 
 function pageCapFor(cfg) {
-  return cfg.monthLock ? 14 : 40;   // 只对「热度」（顺序翻页）有意义
+  return cfg.monthLock ? 14 : 40;   // 只对顺序翻页（随机/权重）有意义；人气档不用游标
 }
 
 function truncated(cfg) {
@@ -942,26 +1067,33 @@ function clipRange(cfg, rg) {
   return { from: rg.from, to };
 }
 
+function userTagParts(cfg, useTags) {
+  if (!(useTags && cfg.tags.length)) return [];
+  // Moebooru：普通标签空格分隔是 AND；每个普通标签加 ~ 后是并集（任意一个命中）。
+  // 只排除源码里的元标签，不能见冒号就排除：re:zero... 这类是真实标签。
+  // -排除、已有 ~、通配符也保持原样。
+  const META = /^(?:[qse]$|(?:ratio|unlocked|deleted|ext|user|sub|vote|fav|md5|rating|width|height|mpixels|score|source|id|date|pool|parent|order|change|holds|pending|shown|limit):)/i;
+  const isPlain = t => !/^[~-]/.test(t) && !META.test(t) && t.indexOf('*') < 0;
+  const useOr = cfg.tagsOr && cfg.tags.filter(isPlain).length > 1;
+  return cfg.tags.map(t => useOr && isPlain(t) ? '~' + t : t);
+}
+
 function buildTagString(cfg, useTags) {
   // Konachan 的 order:random 叠日期区间是正常的（每次请求重新随机、返回满 100 条），
   // 不像 yande.re 那样会退化成 0~3 条，所以不需要换 order:date 绕。
-  const orderName = cfg.sort === 'weight' ? 'random' : (cfg.sort || 'random');
+  // 人气档走 order:score；不能发 order:popular —— Konachan/Moebooru 没有这个 order（会被忽略）。
+  const orderName = cfg.sort === 'weight' ? 'random'
+    : (cfg.sort === 'popular' ? 'score' : (cfg.sort || 'random'));
   const parts = ['order:' + orderName];   // 必须第一个，否则排序失效
-  if (useTags && cfg.tags.length) {
-    // Moebooru：普通标签空格分隔是 AND；每个普通标签加 ~ 后是并集（任意一个命中）。
-    // 只排除源码里的元标签，不能见冒号就排除：re:zero... 这类是真实标签。
-    // -排除、已有 ~、通配符也保持原样。
-    const META = /^(?:[qse]$|(?:ratio|unlocked|deleted|ext|user|sub|vote|fav|md5|rating|width|height|mpixels|score|source|id|date|pool|parent|order|change|holds|pending|shown|limit):)/i;
-    const isPlain = t => !/^[~-]/.test(t) && !META.test(t) && t.indexOf('*') < 0;
-    const useOr = cfg.tagsOr && cfg.tags.filter(isPlain).length > 1;
-    parts.push(...cfg.tags.map(t => useOr && isPlain(t) ? '~' + t : t));
-  }
+  parts.push(...userTagParts(cfg, useTags));
   if (cfg.ratingTag) parts.push(cfg.ratingTag);
   if (cfg.dateFilter) parts.push(cfg.dateFilter);
   return parts.join(' ');
 }
 
 function effPeriod(cfg) {
+  // 人气档有独立的有效时段（上限 180 天），回放/角标都以它为准
+  if (cfg.sort === 'popular') return cfg.popularPeriodDays || 0;
   // date:<... 只有上限，不可把用户选择的 1/7 天写成实际下限。
   return cfg.dateFilter && !/^date:</.test(cfg.dateFilter) ? (cfg.periodDays || 0) : 0;
 }
@@ -1275,6 +1407,194 @@ function monthRange(key) {
   return { from: key + '-01', to: key + '-' + String(last).padStart(2, '0') };
 }
 
+/* =================== 人气档：多路候选 + RRF 名次融合 =================== */
+
+function popularRangeExpr(fromDays, toDays) {
+  const lo = ymdDaysAgo(Math.max(1, fromDays | 0));
+  if (!toDays) return 'date:>' + lo;                 // 近 N 天（不含边界日）
+  return 'date:' + lo + '..' + ymdDaysAgo(toDays);   // [N 天前 .. M 天前]，边界日归 older 一侧
+}
+
+// 人气档补袋：recent（近 14 天）+ mature（15~180 天，带跳页游标）+ official（官方周榜，仅无标签）
+// 三路各取候选并记源站原始名次 → RRF 融合 → 变体/上传者去重 → 按 RRF 加权不放回抽样。
+// 严格三路 < 每袋张数时才统一兜底：扩时段 → 去标签 → 放宽画幅，每级 1 个请求、凑够即停。
+// 请求：严格最多 POPULAR_STRICT_REQ = 6（含官方榜真实请求，缓存命中不算），兜底最多 3；
+// 全程受 MAX_REQ_PER_RENDER 与 18 秒 deadline 约束；不走 search() 的放宽链和游标。
+async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
+  const out = { requests: 0, added: 0, error: null, status: null };
+  const host = konachanHostFor(cfg);
+  const days = Math.max(1, cfg.popularPeriodDays || 180);
+  const strictPd = days;
+  const cand = new Map();          // uid -> { it, ranks:{recent|mature|official|ext|tf|rl: rank} }
+  let pp = pool.popular && typeof pool.popular === 'object' ? pool.popular : null;
+  if (!pp) pp = { maturePage: 1, officialAt: 0, officialHost: '', officialItems: [] };
+  if (!(Number(pp.maturePage) >= 1)) pp.maturePage = 1;
+  if (!Array.isArray(pp.officialItems)) pp.officialItems = [];
+  pool.popular = pp;
+
+  let lastErr = null;
+  let stopAll = false;
+  const spent = () => !!(cfg.req && cfg.req.n >= MAX_REQ_PER_RENDER) || pastDeadline(cfg) || remainingMs(cfg) < 1500;
+  // 越小越严格：严格 0 < 放宽画幅 1 < 去标签 2 < 扩时段 4；多路同图取最严格那份 meta
+  const metaRank = m => (m && m.rl ? 1 : 0) + (m && m.tf ? 2 : 0) + (m && m.pd > strictPd ? 4 : 0);
+  const metaOf = (pd, rl, tf) => ({ pd: pd > 0 ? pd : 0, rl: rl ? 1 : 0, tf: tf ? 1 : 0 });
+
+  // 候选入池：名次一律用源站原始位置（过滤掉看过/不合格的也不重新编号，
+  // 否则深挖得越深反而越「人气」，逻辑就反了）
+  const addFrom = (items, path, rankBase, filtCfg) => {
+    let added = 0;
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const uid = String(it.uid);
+      if (badSet.has(uid) || seen.has(uid)) continue;
+      if (!passesFilter(it, filtCfg)) continue;
+      const rank = rankBase + i + 1;
+      const cur = cand.get(uid);
+      if (!cur) { cand.set(uid, { it, ranks: { [path]: rank } }); added++; continue; }
+      if (!(path in cur.ranks)) cur.ranks[path] = rank;
+      if (metaRank(it.meta) < metaRank(cur.it.meta)) cur.it = it;
+    }
+    return added;
+  };
+
+  let requests = 0;
+  const request = async (url, meta) => {
+    if (stopAll || spent()) return null;
+    const cc = Object.assign({}, cfg, { timeoutOverride: Math.max(1000, Math.min(cfg.metaTimeoutMs || META_TIMEOUT_MS, remainingMs(cfg) - 500)) });
+    cfg.req.n++;
+    requests++;
+    out.requests = requests;
+    try {
+      const data = await fetchJson(ctx, url, cc);
+      return { raw: data.length, items: normalize(data, host, meta) };
+    } catch (e) {
+      lastErr = e;
+      if (e && (e.status === 429 || e.status === 403)) stopAll = true;   // 限流/拒绝：立刻停所有路
+      return { failed: true };
+    }
+  };
+  const pageUrl = (dateExpr, page, useTags) => {
+    const c = Object.assign({}, cfg, { dateFilter: dateExpr || '' });
+    return HOSTS[host] + '?tags=' + encodeURIComponent(buildTagString(c, useTags)) + '&limit=100&page=' + page;
+  };
+
+  // ── ① 严格三路 ──
+  const recentExpr = popularRangeExpr(Math.min(MATURE_DAYS, days), 0);
+  const matureOn = days > MATURE_DAYS;
+  const matureExpr = matureOn ? popularRangeExpr(days, MATURE_DAYS) : '';
+  const st = {
+    recent: { page: 1, yield: -1, dead: false },
+    mature: { page: Math.max(1, pp.maturePage | 0), yield: -1, dead: !matureOn }
+  };
+  const strictLeft = () => POPULAR_STRICT_REQ - requests;
+
+  const fetchRecent = async () => {
+    if (st.recent.dead || stopAll || strictLeft() <= 0 || spent()) return 0;
+    const page = st.recent.page;
+    const r = await request(pageUrl(recentExpr, page, true), metaOf(days, 0, 0));
+    if (!r) return 0;
+    if (r.failed) { st.recent.dead = true; return 0; }
+    const y = addFrom(r.items, 'recent', (page - 1) * 100, cfg);
+    st.recent.yield = y;
+    st.recent.page = page + 1;
+    if (r.raw < 100 || page >= 3) st.recent.dead = true;   // 新图路每次都从 page=1 起，同一次补袋最多翻 3 页
+    return y;
+  };
+  const fetchMature = async () => {
+    if (st.mature.dead || stopAll || strictLeft() <= 0 || spent()) return 0;
+    const page = st.mature.page;
+    const r = await request(pageUrl(matureExpr, page, true), metaOf(days, 0, 0));
+    if (!r) return 0;
+    if (r.failed) { st.mature.dead = true; return 0; }     // 失败保留原页，下次重试同一页（不能跳过没读到的进度）
+    const y = addFrom(r.items, 'mature', (page - 1) * 100, cfg);
+    st.mature.yield = y;
+    let next;
+    if (r.raw < 100) { next = 1; st.mature.dead = true; }  // 到尾：游标回绕 1 并标记本路枯竭
+    else if (y <= 10) next = page + 3;                     // 九成被看过/过滤挡住 → 跳 2 页，不一页页磨历史覆盖区
+    else next = page + 1;
+    if (next > POPULAR_MATURE_PAGE_CAP) next = 1;
+    pp.maturePage = next;
+    st.mature.page = next;
+    return y;
+  };
+
+  // 官方周榜（Moebooru popular_recent：时段内 score 降序、limit 40、不接受标签）
+  // 只在没设标签时作加成路；结果缓存 6 小时，host 变了（分级开关导致 .net/.com 切换）就重取
+  let officialUsed = false;
+  const officialUrl = HOSTS[host].replace('/post.json', '/post/popular_recent.json?period=1w');
+  const loadOfficial = async () => {
+    if (cfg.tags.length) return 0;             // 设了标签就不走这一路（它不认标签，会推无关图）
+    const cachedOk = pp.officialHost === host && Number(pp.officialAt || 0) > 0
+      && Date.now() - Number(pp.officialAt) < POPULAR_OFFICIAL_TTL_MS && pp.officialItems.length > 0;
+    if (cachedOk) { officialUsed = true; return addFrom(pp.officialItems, 'official', 0, cfg); }
+    if (stopAll || strictLeft() <= 0 || spent()) return 0;
+    const r = await request(officialUrl, metaOf(days, 0, 0));
+    if (r && !r.failed) {
+      pp.officialItems = r.items.map(it => Object.assign({}, it, { meta: metaOf(days, 0, 0) }));
+      pp.officialAt = Date.now();
+      pp.officialHost = host;
+      officialUsed = true;
+      return addFrom(r.items, 'official', 0, cfg);
+    }
+    // 请求失败：有旧缓存就用旧的加成；没有就跳过这一路，不把整轮判失败
+    if (pp.officialItems.length) { officialUsed = true; return addFrom(pp.officialItems, 'official', 0, cfg); }
+    return 0;
+  };
+
+  await fetchRecent();
+  if (matureOn && !stopAll) await fetchMature();
+  if (!stopAll) await loadOfficial();
+
+  // ── ② 自适应翻页：凑够 POPULAR_TARGET（3×每袋）未看过候选，或严格 6 个请求用完 ──
+  while (cand.size < POPULAR_TARGET && !stopAll && strictLeft() > 0 && !spent()) {
+    const canM = !st.mature.dead;
+    const canR = !st.recent.dead;
+    if (!canM && !canR) break;
+    // 边际产出高的先翻；并列时优先 mature（供给主力），其次 recent
+    const pickM = canM && (!canR || st.mature.yield >= st.recent.yield);
+    if (pickM) await fetchMature(); else await fetchRecent();
+  }
+
+  // ── ③ 严格档不够每袋张数才统一兜底：扩时段 → 去标签 → 放宽画幅，每级 1 个请求，凑够即停 ──
+  const baseRange = matureOn ? matureExpr : recentExpr;
+  const steps = [];
+  if (days < 365) steps.push({ path: 'ext', expr: popularRangeExpr(365, MATURE_DAYS), meta: metaOf(365, 0, 0), useTags: true, filt: cfg });
+  if (cfg.tags.length) steps.push({ path: 'tf', expr: baseRange, meta: metaOf(days, 0, 1), useTags: false, filt: cfg });
+  if (cfg.customOn) steps.push({ path: 'rl', expr: baseRange, meta: metaOf(days, 1, 0), useTags: true, filt: variantCfg(cfg, metaOf(days, 1, 0)) });
+  for (let i = 0; i < steps.length && cand.size < cfg.bagSize && !stopAll && !spent(); i++) {
+    const s = steps[i];
+    const r = await request(pageUrl(s.expr, 1, s.useTags), s.meta);
+    if (!r || r.failed) continue;
+    addFrom(r.items, s.path, 0, s.filt);
+  }
+
+  if (!cand.size) {
+    out.error = lastErr || new Error('人气档没有取到新图');
+    out.status = lastErr && lastErr.status ? lastErr.status : null;
+    return out;
+  }
+
+  // ── ④ RRF 融合 → 按 rrf 降序 → 变体/上传者去重 → 按 rrf 加权不放回抽样 ──
+  const list = Array.from(cand.values()).map(c => {
+    let rrf = 0;
+    Object.keys(c.ranks).forEach(k => { const w = RRF_W[k] || 0; if (w) rrf += w / (RRF_K + c.ranks[k]); });
+    return Object.assign({}, c.it, { rrf: Math.round(rrf * 1e5) / 1e5 });
+  }).sort((a, b) => b.rrf - a.rrf);
+  const maxRrf = list[0].rrf || 1e-9;
+  const deduped = dedupeVariants(list, cfg.variantDedupe, cfg.artistCap);
+  const sampled = deduped.map(it => {
+    // 归一化到 (0,1]：榜首 w=1、尾部 w≥0.05 —— rrf 绝对值只有 0.01 量级，不归一化抽样会退化
+    const w = Math.max(0.05, Math.min(1, it.rrf / maxRrf));
+    return { it, key: Math.pow(Math.random(), 1 / w) };
+  }).sort((a, b) => b.key - a.key).map(x => x.it);
+
+  bag.items = sampled.slice(0, cfg.bagSize);
+  bag.popularAt = Date.now();
+  bag.popularSrc = { recent: st.recent.yield, mature: st.mature.yield, official: officialUsed ? 1 : 0, cand: list.length, req: requests };
+  out.added = bag.items.length;
+  return out;
+}
+
 // 机会式预补货：在「本来命中缓存、秒回」的那次渲染里，顺手把袋子补一点。
 // 显示的还是旧图，用户无感；等到真该换图时，袋里已有货，只剩下载这一步。
 async function prefetchBag(ctx, cfg, sig) {
@@ -1286,21 +1606,20 @@ async function prefetchBag(ctx, cfg, sig) {
       resetSearchBackoff(bag);
       bag.searchRev = 3;
     }
-    const history = new Set((readJSON(ctx, K.history) || []).map(String));
+    const seen = loadSeen(ctx, readJSON(ctx, K.history) || [], null);
     const retries = readRetries(ctx);
-    prepareBag(bag, history, new Set(Object.keys(readBad(ctx))), retries);
+    prepareBag(bag, seen, new Set(Object.keys(readBad(ctx))), retries);
     writeJSON(ctx, bagKey(cfg), bag);
     if (Number(bag.nextPrefetchAt || 0) > Date.now()) return;
     const size = cfg.bagSize || 50;
     // 只在袋子空了才补（不是「少于一半」）：把离线成本压到最少次数
     if (Array.isArray(bag.items) && bag.items.length > 0) return;
-    // 「热度」是顺序翻页，补货必须维护一个页游标；这里没有可靠游标（bag.page 从没人写），
+    // 「人气」是独立三路补袋、「随机/权重」是固定首页，都不走这里的单页预补货：
     // 会永远只补第 2 页 → 直接跳过预补货，交给主流程按 pool.page 正常翻。
     if (!isRandomLike(cfg)) return;
 
     const badSet = new Set(Object.keys(readBad(ctx)));
     Object.keys(retries).forEach(id => { if (retries[id].nextAt > Date.now()) badSet.add(id); });
-    const historySet = new Set((readJSON(ctx, K.history) || []).map(String));
     // 轻量模式：最多 1 档 1 页 4 秒 —— 缓存命中那次渲染最多多花 4 秒，通常就是 5 毫秒
     let c = Object.assign({}, cfg, { lightRetry: true, metaTimeoutMs: 4000 });
     let shiftedBlock = null;
@@ -1327,7 +1646,7 @@ async function prefetchBag(ctx, cfg, sig) {
     const state = searchState(pool, c);
     let res;
     try {
-      res = await search(ctx, c, page, state.plan, badSet, historySet, null);
+      res = await search(ctx, c, page, state.plan, badSet, seen, null);
     } catch (e) {
       if (shiftedBlock) bag.blocks.unshift(shiftedBlock);
       bag.nextPrefetchAt = Date.now() + 5 * 60000;
@@ -1344,7 +1663,6 @@ async function prefetchBag(ctx, cfg, sig) {
     ctx.storage.set(K.lastPrefetch + cfg.ratioLabel, String(Date.now()));
     const add = dedupeVariants(res.items, cfg.variantDedupe, cfg.artistCap);
     const have = new Set((bag.items || []).map(it => String(it.uid)));
-    const seen = new Set((readJSON(ctx, K.history) || []).map(String));
     const merged = (bag.items || []).concat(add.filter(it => !have.has(String(it.uid)) && !seen.has(String(it.uid))));
     bag.items = (cfg.weighted ? weightedShuffle(merged, cfg.weightK) : shuffleArr(merged)).slice(0, size);
     bag.sig = sig;
