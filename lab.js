@@ -28,7 +28,7 @@
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.5.6-lab';
+const SCRIPT_VER = 'v8.5.7-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
@@ -275,7 +275,10 @@ export default async function (ctx) {
       // 6 页各回 3 条累加成 18 ≥ 12，会把薄块判成厚块
       let rawGot = 0;
       const maxPages = bag.exhaustedAt ? 1 : 6;   // 库尽后的重搜只取 1 页（原来读的是局部 cfg.lightRetry，恒为 6）
-      while (pages < maxPages && acc.length < cfg.bagSize && searches < 6) {
+      // 凑袋看「去重后的有效数」：一页里同一画师的变体会被 dedupeVariants 砍掉，
+      // 只看去重前 acc.length 常常 50 张凑满、去重后只剩十几张甚至 0 张却不再翻页
+      const dedupedLen = () => dedupeVariants(acc, cfg.variantDedupe, cfg.artistCap).length;
+      while (pages < maxPages && dedupedLen() < cfg.bagSize && searches < 6) {
         try {
           let c = cfg;
           if (cfg.monthSlice && cfg.periodDays > 0 && !bag.noMonth) {
@@ -421,7 +424,8 @@ export default async function (ctx) {
 
   if (!candidate) {
     if (cached && cached.dataUri) {
-      return buildWidget(Object.assign({}, cached, { searches }), family, Object.assign({}, cfg, { cachedView: true }), new Date(now + 10 * 60000).toISOString());
+      return buildWidget(Object.assign({}, cached, { searches }), family,
+        Object.assign({}, cfg, { cachedView: true, liveDbg: dbgSnapshot(bag, cfg) }), new Date(now + 10 * 60000).toISOString());
     }
     return buildError(lastError || emptyHint(cfg), cfg, new Date(now + 15 * 60000).toISOString());
   }
@@ -479,7 +483,8 @@ export default async function (ctx) {
 
   if (!img) {
     const wait = errorStatus === 429 ? 45 : (errorStatus === 403 ? 20 : 10);
-    if (cached && cached.dataUri) return buildWidget(Object.assign({}, cached, { searches }), family, Object.assign({}, cfg, { cachedView: true }), new Date(now + wait * 60000).toISOString());
+    if (cached && cached.dataUri) return buildWidget(Object.assign({}, cached, { searches }), family,
+      Object.assign({}, cfg, { cachedView: true, liveDbg: dbgSnapshot(bag, cfg) }), new Date(now + wait * 60000).toISOString());
     return buildError(lastError || '图片下载失败', cfg, new Date(now + Math.min(wait, 15) * 60000).toISOString());
   }
 
@@ -509,23 +514,17 @@ export default async function (ctx) {
     at: now,
     // DEBUG 诊断：袋余量 / 连续搜索落空次数 / 退避剩余分钟 / 最近一次补袋（added/requests/status）
     // 看到「库尽轮换」时先看这里：袋>0 还回放才算异常；退>0 说明只是在退避期
-    dbg: {
-      bag: bag.items.length,
-      misses: Number(bag.searchMisses) || 0,
-      waitMin: Math.max(0, Math.ceil(((Number(bag.nextSearchAt) || 0) - Date.now()) / 60000)),
-      refill: bag.lastRefill || null,
-      // 本轮渲染耗时（毫秒）：调试时和 searches 对照，看是不是 18 秒 deadline 把兜底挤掉了
-      ms: cfg.startedAt ? Date.now() - cfg.startedAt : 0
-    }
+    dbg: dbgSnapshot(bag, cfg)
   };
 
   const cacheOk = writeJSON(ctx, K.cache + family, entry);
   if (!cacheOk) entry.cacheFailed = true;
+  let writeFailed = false;
   const hi = history.findIndex(x => String(x) === String(candidate.uid));
   if (hi >= 0) history.splice(hi, 1);
   history.push(candidate.uid);
   while (history.length > cfg.maxHistory) history.shift();
-  writeJSON(ctx, K.history, history);
+  if (!writeJSON(ctx, K.history, history)) writeFailed = true;
   // 记住最近展示过的图（只留元数据，不含 base64），供「回放」用
   // 回放只需要「能重新下载的一张图」：sample 地址 + 尺寸 + 分级 + 画幅标签。
   // 键就是 uid，所以不用再存一遍。实测单条约 345 字节（sample 文件名里带整串标签），
@@ -544,11 +543,13 @@ export default async function (ctx) {
   // 轮换时会全部被跳过，实际可轮换的范围比「记忆窗口」小一截。
   const keepShown = {};
   history.forEach(id => { const k = String(id); if (shown[k]) keepShown[k] = shown[k]; });
-  writeJSON(ctx, K.shown, keepShown);
+  if (!writeJSON(ctx, K.shown, keepShown)) writeFailed = true;
   // 看过集合最后写：history/shown 先落盘，中途崩溃也能靠并集播种补回来；
   // 回放旧图也要把它移到 seen 末尾（否则反复回放的图会在头部被裁掉、之后又被当新图抓回来）
   seen.mark(candidate.uid);
-  seen.save();
+  if (!seen.save()) writeFailed = true;
+  // 写失败（storage 满/超限）会把去重/回放池悄悄丢一部分，DEBUG 里标出来
+  if (writeFailed) entry.writeFailed = true;
   ctx.storage.set(K.lastShow + family, String(now));
 
   return buildWidget(entry, family, cfg, nextIso(cfg.cooldownMin > 0 ? cfg.cooldownMin : 15));
@@ -589,7 +590,7 @@ const EXHAUST_RECHECK_MS = 6 * 3600 * 1000;
 const DEADLINE_MS = 18000;
 const META_TIMEOUT_MS = 8000;    // 单次元数据请求
 const IMG_TIMEOUT_MS = 12000;    // 单张图下载
-const SEARCH_BUDGET = 8;         // 单次 search() 的请求上限：放宽链最多 8 档，设 6 会永远跑不到最后两档
+const SEARCH_BUDGET = 9;         // 单次 search() 的请求上限：放宽链最多 9 档（含 tf+rl 组合档），设小会跑不到最后两档
 const MAX_REQ_PER_RENDER = 12;   // 单次渲染的元数据请求总上限（一条完整的放宽链 8 档 + 再补 4 次翻页）
 
 // 「权重」档的两个固定值（不暴露成设置项）
@@ -1169,6 +1170,14 @@ function buildAttempts(cfg, plan) {
   list.push({ cfg, useTags: true, meta: strict });
   if (cfg.tags.length) list.push({ cfg, useTags: false, meta: Object.assign({}, strict, { tf: 1 }) });
   if (cfg.customOn) list.push({ cfg: variantCfg(cfg, Object.assign({}, strict, { rl: 1 })), useTags: withTags, meta: Object.assign({}, strict, { rl: 1 }) });
+  // 标签 + 画幅同时过窄时，光有「去标签」「放宽画幅」两档各试一次都拿不到结果 → 补一个组合档
+  if (cfg.tags.length && cfg.customOn) {
+    list.push({
+      cfg: variantCfg(cfg, Object.assign({}, strict, { rl: 1 })),
+      useTags: false,
+      meta: Object.assign({}, strict, { tf: 1, rl: 1 })
+    });
+  }
 
   // 时段阶梯：保住评分
   if (effPeriod(cfg) > 0 && !cfg.monthLock) {
@@ -1184,7 +1193,16 @@ function buildAttempts(cfg, plan) {
       useTags: withTags, meta: Object.assign({}, strict, { pd: 0 })
     });
   }
-  return list;
+  // 去重：上次成功的 plan 档位常常与后面的固定档（如 rl / tf+rl）完全相同，
+  // 重复出现会把同一请求打两遍、白占 SEARCH_BUDGET
+  const seenKeys = new Set();
+  return list.filter(a => {
+    const m = a.meta || {};
+    const key = [m.pd || 0, m.rl ? 1 : 0, m.tf ? 1 : 0, a.useTags ? 1 : 0].join('|');
+    if (seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    return true;
+  });
 }
 
 async function search(ctx, cfg, page, plan, skipSet, historySet, hostOrder) {
@@ -1524,8 +1542,8 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   const matureOn = days > MATURE_DAYS;
   const matureExpr = matureOn ? popularRangeExpr(days, MATURE_DAYS) : '';
   const st = {
-    recent: { page: 1, yield: -1, dead: false },
-    mature: { page: Math.max(1, pp.maturePage | 0), yield: -1, dead: !matureOn }
+    recent: { page: 1, yield: -1, added: -1, dead: false },
+    mature: { page: Math.max(1, pp.maturePage | 0), yield: -1, added: -1, dead: !matureOn }
   };
   const strictLeft = () => POPULAR_STRICT_REQ - requests;
 
@@ -1537,6 +1555,7 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
     if (r.failed) { st.recent.dead = true; return 0; }
     const rr = addFrom(r.items, 'recent', (page - 1) * 100, cfg);
     st.recent.yield = rr.fresh;
+    st.recent.added = rr.added;
     st.recent.page = page + 1;
     if (r.raw < 100 || page >= 3) st.recent.dead = true;   // 新图路每次都从 page=1 起，同一次补袋最多翻 3 页
     return rr.fresh;
@@ -1552,6 +1571,7 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
     // 否则一页的图大半已被 recent/official 收进池子时，会被误判成「九成看过」而跳页
     const y = rr.fresh;
     st.mature.yield = y;
+    st.mature.added = rr.added;
     let next;
     if (r.raw < 100) {
       // 到尾（或空页）：游标回绕并标记本路枯竭。
@@ -1622,8 +1642,12 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
     const canM = !st.mature.dead;
     const canR = !st.recent.dead;
     if (!canM && !canR) break;
-    // 边际产出高的先翻；并列时优先 mature（供给主力），其次 recent
-    const pickM = canM && (!canR || st.mature.yield >= st.recent.yield);
+    // 先看「真正新增到池里」的条数（added）：fresh 会把已经在池里的重复命中算进去，
+    // 只看 fresh 的话一路新增为 0 也可能因重复命中反复被选中、白烧严格预算；
+    // added 并列再看 fresh，最后并列优先 mature（供给主力），其次 recent
+    const pickM = canM && (!canR
+      || st.mature.added > st.recent.added
+      || (st.mature.added === st.recent.added && st.mature.yield >= st.recent.yield));
     if (pickM) await fetchMature(); else await fetchRecent();
   }
 
@@ -1672,10 +1696,15 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
     return { it, key: Math.pow(Math.random(), 1 / w) };
   }).sort((a, b) => b.key - a.key).map(x => x.it);
 
-  bag.items = sampled.slice(0, cfg.bagSize);
-  bag.popularAt = Date.now();
+  const picked = sampled.slice(0, cfg.bagSize);
+  // 候选全是子图/变体/同上传者被去重吃光时 picked 可能为空：
+  // 这时绝不能把空数组写进袋子（会把上一批旧候选整袋清掉→直接退避回放）
+  if (picked.length) {
+    bag.items = picked;
+    bag.popularAt = Date.now();
+  }
   bag.popularSrc = { recent: st.recent.yield, mature: st.mature.yield, official: officialUsed ? 1 : 0, cand: list.length, req: requests, seenBlocked: stats.k, filtered: stats.f };
-  out.added = bag.items.length;
+  out.added = picked.length;
   out.seenBlocked = stats.k;
   out.filtered = stats.f;
   return out;
@@ -1754,7 +1783,9 @@ async function prefetchBag(ctx, cfg, sig) {
       res = await search(ctx, c, page, state.plan, badSet, seen, null);
     } catch (e) {
       if (shiftedBlock) bag.blocks.unshift(shiftedBlock);
-      bag.nextPrefetchAt = Date.now() + 5 * 60000;
+      // 403/429 也按主流程的档位暂停预补货（20 / 30 分钟起），不要 5 分钟后又去撞限流
+      const st = e && e.status;
+      bag.nextPrefetchAt = Date.now() + (st === 429 ? 30 : st === 403 ? 20 : 5) * 60000;
       writeJSON(ctx, bagKey(cfg), bag);
       throw e;
     }
@@ -2101,6 +2132,17 @@ function cacheRatingAllowed(entry, cfg) {
 
 /* ============================ 渲染 ============================ */
 
+// DEBUG 诊断快照：袋余量 / 连续落空次数 / 退避剩余分钟 / 最近一次补袋 / 本轮耗时
+function dbgSnapshot(bag, cfg) {
+  return {
+    bag: bag && Array.isArray(bag.items) ? bag.items.length : 0,
+    misses: Number(bag && bag.searchMisses) || 0,
+    waitMin: Math.max(0, Math.ceil(((Number(bag && bag.nextSearchAt) || 0) - Date.now()) / 60000)),
+    refill: (bag && bag.lastRefill) || null,
+    ms: cfg && cfg.startedAt ? Date.now() - cfg.startedAt : 0
+  };
+}
+
 function buildWidget(entry, family, cfg, refreshAfter) {
   const children = [];
   const lines = [];
@@ -2133,16 +2175,18 @@ function buildWidget(entry, family, cfg, refreshAfter) {
     });
     // 第二行：诊断（回放/搜索次数/袋余量/落空次数/退避剩余/上次补袋/放宽标记/标签）
     // 放第二行才不会被第一行挤到屏幕外看不到
-    // 缓存命中 / PIN / 失败回退时显示的是上一轮存的图，dbg 也是上一轮的 →
-    // 别把旧状态当成本轮状态显示（会误判「退 0m 却还在回放」「袋有货还回放」），标明「缓存」即可
-    let dbg2 = cfg.cachedView
-      ? `缓存(上次) ${entry.searches}搜`
-      : `${entry.recycled ? '回放 ' : ''}${entry.searches}搜`
-        + (entry.dbg ? ` 袋${entry.dbg.bag} 错${entry.dbg.misses} 退${entry.dbg.waitMin}m`
-          + (entry.dbg.refill ? ` 补${entry.dbg.refill.a}/${entry.dbg.refill.r}${entry.dbg.refill.s ? '!' + entry.dbg.refill.s : ''}`
-            + (entry.dbg.refill.k !== undefined ? ` 看${entry.dbg.refill.k}筛${entry.dbg.refill.f}` : '') : '')
-          + (entry.dbg.ms ? ` ${(entry.dbg.ms / 1000).toFixed(1)}s` : '') : '');
+    // 缓存命中 / PIN 显示的是上一轮存的图，dbg 也是上一轮的 → 标「缓存(上次)」。
+    // 但「本轮搜完没图、回退到缓存」时，本轮自己的搜索数/袋/退避/补袋才是诊断要看的 → 用 liveDbg 显示
+    const fmtDbg = d => d ? ` 袋${d.bag} 错${d.misses} 退${d.waitMin}m`
+      + (d.refill ? ` 补${d.refill.a}/${d.refill.r}${d.refill.s ? '!' + d.refill.s : ''}`
+        + (d.refill.k !== undefined ? ` 看${d.refill.k}筛${d.refill.f}` : '') : '')
+      + (d.ms ? ` ${(d.ms / 1000).toFixed(1)}s` : '') : '';
+    let dbg2;
+    if (cfg.liveDbg) dbg2 = `${entry.searches}搜` + fmtDbg(cfg.liveDbg) + ' 回退';
+    else if (cfg.cachedView) dbg2 = `缓存(上次) ${entry.searches}搜`;
+    else dbg2 = `${entry.recycled ? '回放 ' : ''}${entry.searches}搜` + fmtDbg(entry.dbg);
     dbg2 += (entry.cacheFailed ? ' 缓存写入失败' : '')
+      + (entry.writeFailed ? ' 写失败' : '')
       + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
       + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''}`;
     lines.push({
