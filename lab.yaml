@@ -1,5 +1,5 @@
 name: Konachan 动漫图 · 实验版
-description: 【测试版】v8.5.2-lab：排序 随机 / 权重 / 人气（默认权重）；人气档三路候选 + RRF 推新近热门；独立看过集合自动迁移；修订 2：退避期内优先发袋里已有候选（不再见退避就回放旧图），DEBUG 加袋余量/退避/补袋诊断
+description: 【测试版】v8.5.3-lab：排序 随机 / 权重 / 人气（默认权重）；人气档三路候选 + RRF 推新近热门；独立看过集合自动迁移；修订 2：退避期优先发袋内候选、袋空才回放；修订 3：DEBUG 拆两行，袋/错/退/补 诊断单独一行不再被截断
 author: Cuttlefish
 icon: https://raw.githubusercontent.com/a13609y/yandere-widget-lab/main/icon.png
 homepage: https://github.com/a13609y/yandere-widget-lab

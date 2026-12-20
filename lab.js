@@ -28,7 +28,7 @@
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.5.2-lab';
+const SCRIPT_VER = 'v8.5.3-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
@@ -2071,20 +2071,30 @@ function buildWidget(entry, family, cfg, refreshAfter) {
   }
 
   if (cfg.debug) {
+    // 第一行：版本/站点/比例/画幅/分级/体积/排序（中号组件一行就这些，再多会被截断）
     lines.push({
       type: 'text',
       text: `${SCRIPT_VER} ${entry.site} ${entry.ar || '-'} ${cfg.ratioLabel} ${entry.rating || '-'}`
         + `${entry.sizeKb ? ' ' + entry.sizeKb + 'KB' : ''}`
-        + ` ${cfg.sortLabel}${cfg.dateFilter ? '/' + cfg.periodLabel : ''}`
-        + (entry.recycled ? ' 回放' : '')
-        + (entry.cacheFailed ? ' 缓存写入失败' : '')
-        + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
-        + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''} ${entry.searches}搜`
-        + (entry.dbg ? ` 袋${entry.dbg.bag} 错${entry.dbg.misses} 退${entry.dbg.waitMin}m`
-          + (entry.dbg.refill ? ` 补${entry.dbg.refill.a}/${entry.dbg.refill.r}${entry.dbg.refill.s ? '!' + entry.dbg.refill.s : ''}` : '') : ''),
+        + ` ${cfg.sortLabel}${cfg.dateFilter ? '/' + cfg.periodLabel : ''}`,
       font: { size: 'caption2' },
       textColor: 'rgba(255,255,255,0.55)',
       maxLines: 1
+    });
+    // 第二行：诊断（回放/搜索次数/袋余量/落空次数/退避剩余/上次补袋/放宽标记/标签）
+    // 放第二行才不会被第一行挤到屏幕外看不到
+    lines.push({
+      type: 'text',
+      text: `${entry.recycled ? '回放 ' : ''}${entry.searches}搜`
+        + (entry.dbg ? ` 袋${entry.dbg.bag} 错${entry.dbg.misses} 退${entry.dbg.waitMin}m`
+          + (entry.dbg.refill ? ` 补${entry.dbg.refill.a}/${entry.dbg.refill.r}${entry.dbg.refill.s ? '!' + entry.dbg.refill.s : ''}` : '') : '')
+        + (entry.cacheFailed ? ' 缓存写入失败' : '')
+        + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
+        + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''}`,
+      font: { size: 'caption2' },
+      textColor: 'rgba(255,255,255,0.55)',
+      maxLines: 2,
+      minScale: 0.75
     });
   }
 
