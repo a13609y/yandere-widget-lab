@@ -28,7 +28,7 @@
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.5.3-lab';
+const SCRIPT_VER = 'v8.5.4-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
@@ -511,7 +511,9 @@ export default async function (ctx) {
       bag: bag.items.length,
       misses: Number(bag.searchMisses) || 0,
       waitMin: Math.max(0, Math.ceil(((Number(bag.nextSearchAt) || 0) - Date.now()) / 60000)),
-      refill: bag.lastRefill || null
+      refill: bag.lastRefill || null,
+      // 本轮渲染耗时（毫秒）：调试时和 searches 对照，看是不是 18 秒 deadline 把兜底挤掉了
+      ms: cfg.startedAt ? Date.now() - cfg.startedAt : 0
     }
   };
 
@@ -733,6 +735,7 @@ function readConfig(env, family) {
     debug: bool('DEBUG', false),
     metaTimeoutMs: META_TIMEOUT_MS,
     dlTimeoutMs: IMG_TIMEOUT_MS,
+    startedAt: Date.now(),
     deadline: Date.now() + DEADLINE_MS
   };
 }
@@ -1436,6 +1439,13 @@ function popularRangeExpr(fromDays, toDays) {
   return 'date:' + lo + '..' + ymdDaysAgo(toDays);   // [N 天前 .. M 天前]，边界日归 older 一侧
 }
 
+// 成熟路回绕时的起点轮转：1 → 2 → 3 → 1…（配合 +3 跳页，跨 3 轮回绕才能覆盖所有页）
+function rotateMatureStart(pp) {
+  const ph = ((Number(pp.maturePhase) || 0) + 1) % 3;
+  pp.maturePhase = ph;
+  return 1 + ph;
+}
+
 // 人气档补袋：recent（近 14 天）+ mature（15~180 天，带跳页游标）+ official（官方周榜，仅无标签）
 // 三路各取候选并记源站原始名次 → RRF 融合 → 变体/上传者去重 → 按 RRF 加权不放回抽样。
 // 严格三路 < 每袋张数时才统一兜底：扩时段 → 去标签 → 放宽画幅，每级 1 个请求、凑够即停。
@@ -1533,10 +1543,15 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
     const y = addFrom(r.items, 'mature', (page - 1) * 100, cfg);
     st.mature.yield = y;
     let next;
-    if (r.raw < 100) { next = 1; st.mature.dead = true; }  // 到尾：游标回绕 1 并标记本路枯竭
-    else if (y <= 10) next = page + 3;                     // 九成被看过/过滤挡住 → 跳 2 页，不一页页磨历史覆盖区
+    if (r.raw < 100) {
+      // 到尾（或空页）：游标回绕并标记本路枯竭。
+      // 回绕时轮转起点 1/2/3 —— 以前固定回 1，配 +3 跳页就永远只访问 1,4,7,10…，
+      // 2/3 的页永远看不到（标签窄、总页数只有几页时，未看过的图恰好就藏在被跳过的页里）。
+      next = rotateMatureStart(pp);
+      st.mature.dead = true;
+    } else if (y <= 10) next = page + 3;                   // 九成被看过/过滤挡住 → 跳 2 页，不一页页磨历史覆盖区
     else next = page + 1;
-    if (next > POPULAR_MATURE_PAGE_CAP) next = 1;
+    if (next > POPULAR_MATURE_PAGE_CAP) next = rotateMatureStart(pp);
     pp.maturePage = next;
     st.mature.page = next;
     return y;
@@ -2087,7 +2102,8 @@ function buildWidget(entry, family, cfg, refreshAfter) {
       type: 'text',
       text: `${entry.recycled ? '回放 ' : ''}${entry.searches}搜`
         + (entry.dbg ? ` 袋${entry.dbg.bag} 错${entry.dbg.misses} 退${entry.dbg.waitMin}m`
-          + (entry.dbg.refill ? ` 补${entry.dbg.refill.a}/${entry.dbg.refill.r}${entry.dbg.refill.s ? '!' + entry.dbg.refill.s : ''}` : '') : '')
+          + (entry.dbg.refill ? ` 补${entry.dbg.refill.a}/${entry.dbg.refill.r}${entry.dbg.refill.s ? '!' + entry.dbg.refill.s : ''}` : '')
+          + (entry.dbg.ms ? ` ${(entry.dbg.ms / 1000).toFixed(1)}s` : '') : '')
         + (entry.cacheFailed ? ' 缓存写入失败' : '')
         + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
         + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''}`,
