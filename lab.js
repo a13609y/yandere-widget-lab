@@ -28,7 +28,7 @@
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.5-lab';
+const SCRIPT_VER = 'v8.5.1-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
@@ -244,10 +244,16 @@ export default async function (ctx) {
       && (!bag.popularAt || now - Number(bag.popularAt) > POPULAR_TTL_MS);
     if (cfg.sort === 'popular' && (!bag.items.length || (popularStale && !exhaustCd))) {
       if (exhaustCd && !bag.items.length) break;
+      const oldItems = bag.items.slice();
       const r = await refillPopularBag(ctx, cfg, bag, pool, seen, badSet);
       searches += r.requests;
       if (r.error) { lastError = (r.error && r.error.message) || '搜索失败'; errorStatus = r.status || null; }
       if (!r.added) refillEmpty = r.requests > 0 || !!r.error;
+      // 只补到几张新候选时，别把旧袋整袋换掉（旧袋可能还有 10 张）：
+      // 新候选按 RRF 抽样顺序在前，旧候选去重后接后面补足到每袋张数
+      if (r.added > 0 && oldItems.length) {
+        bag.items = mergePopularItems(bag.items, oldItems, cfg.bagSize, seen, badSet);
+      }
       pool.sig = sig;
       writeJSON(ctx, poolKey, pool);
       writeJSON(ctx, bagKey(cfg), bag);
@@ -1427,7 +1433,7 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   const strictPd = days;
   const cand = new Map();          // uid -> { it, ranks:{recent|mature|official|ext|tf|rl: rank} }
   let pp = pool.popular && typeof pool.popular === 'object' ? pool.popular : null;
-  if (!pp) pp = { maturePage: 1, officialAt: 0, officialHost: '', officialItems: [] };
+  if (!pp) pp = { maturePage: 1, officialAt: 0, officialHost: '', officialPeriod: '', officialItems: [] };
   if (!(Number(pp.maturePage) >= 1)) pp.maturePage = 1;
   if (!Array.isArray(pp.officialItems)) pp.officialItems = [];
   pool.popular = pp;
@@ -1441,7 +1447,9 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
 
   // 候选入池：名次一律用源站原始位置（过滤掉看过/不合格的也不重新编号，
   // 否则深挖得越深反而越「人气」，逻辑就反了）
-  const addFrom = (items, path, rankBase, filtCfg) => {
+  // onlyNew=true（兜底路）：已经在池里的图不再加第二份名次 —— 兜底查询和严格路大量重叠，
+  // 再叠加名次会让同一张图因为「被查到的次数多」而虚高，名次就被查询次数污染了。
+  const addFrom = (items, path, rankBase, filtCfg, onlyNew) => {
     let added = 0;
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
@@ -1451,6 +1459,7 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
       const rank = rankBase + i + 1;
       const cur = cand.get(uid);
       if (!cur) { cand.set(uid, { it, ranks: { [path]: rank } }); added++; continue; }
+      if (onlyNew) continue;
       if (!(path in cur.ranks)) cur.ranks[path] = rank;
       if (metaRank(it.meta) < metaRank(cur.it.meta)) cur.it = it;
     }
@@ -1519,25 +1528,37 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   };
 
   // 官方周榜（Moebooru popular_recent：时段内 score 降序、limit 40、不接受标签）
-  // 只在没设标签时作加成路；结果缓存 6 小时，host 变了（分级开关导致 .net/.com 切换）就重取
+  // 只在没设标签时作加成路；结果缓存 6 小时，host 或 period 变了就重取。
+  // 时段要跟着用户的 PERIOD 走：只能选 1d / 1w（Moebooru 只认 1d/1w/1m/1y），
+  // 选「一天内」时如果还硬拉 1w，会把 7 天内的图当严格档塞进来，突破时段设置。
   let officialUsed = false;
-  const officialUrl = HOSTS[host].replace('/post.json', '/post/popular_recent.json?period=1w');
+  const officialPeriod = days <= 1 ? '1d' : '1w';
+  const officialUrl = HOSTS[host].replace('/post.json', '/post/popular_recent.json?period=' + officialPeriod);
+  // 榜的窗口按 index_timestamp（审核时间）算，可能比投稿时间新；再按投稿时间过滤一次，
+  // 保证「一天内/一周内」不会漏进更老的图
+  const withinPeriod = it => !it.created || !days || it.created * 1000 >= Date.now() - days * 86400000;
+  const addOfficial = items => addFrom((items || []).filter(withinPeriod), 'official', 0, cfg);
   const loadOfficial = async () => {
     if (cfg.tags.length) return 0;             // 设了标签就不走这一路（它不认标签，会推无关图）
-    const cachedOk = pp.officialHost === host && Number(pp.officialAt || 0) > 0
+    const cachedOk = pp.officialHost === host && pp.officialPeriod === officialPeriod
+      && Number(pp.officialAt || 0) > 0
       && Date.now() - Number(pp.officialAt) < POPULAR_OFFICIAL_TTL_MS && pp.officialItems.length > 0;
-    if (cachedOk) { officialUsed = true; return addFrom(pp.officialItems, 'official', 0, cfg); }
+    if (cachedOk) { officialUsed = true; return addOfficial(pp.officialItems); }
     if (stopAll || strictLeft() <= 0 || spent()) return 0;
     const r = await request(officialUrl, metaOf(days, 0, 0));
     if (r && !r.failed) {
       pp.officialItems = r.items.map(it => Object.assign({}, it, { meta: metaOf(days, 0, 0) }));
       pp.officialAt = Date.now();
       pp.officialHost = host;
+      pp.officialPeriod = officialPeriod;
       officialUsed = true;
-      return addFrom(r.items, 'official', 0, cfg);
+      return addOfficial(r.items);
     }
-    // 请求失败：有旧缓存就用旧的加成；没有就跳过这一路，不把整轮判失败
-    if (pp.officialItems.length) { officialUsed = true; return addFrom(pp.officialItems, 'official', 0, cfg); }
+    // 请求失败：有旧缓存（同 host/同 period）就用旧的加成；没有就跳过这一路，不把整轮判失败
+    if (pp.officialItems.length && pp.officialHost === host && pp.officialPeriod === officialPeriod) {
+      officialUsed = true;
+      return addOfficial(pp.officialItems);
+    }
     return 0;
   };
 
@@ -1555,17 +1576,20 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
     if (pickM) await fetchMature(); else await fetchRecent();
   }
 
-  // ── ③ 严格档不够每袋张数才统一兜底：扩时段 → 去标签 → 放宽画幅，每级 1 个请求，凑够即停 ──
+  // ── ③ 严格档不够每袋张数才统一兜底：扩时段（阶梯 180 → 365）→ 去标签 → 放宽画幅 ──
+  // 每级 1 个请求、凑够即停；兜底只收「池里还没有的图」，不给已在池里的图叠加第二份名次
   const baseRange = matureOn ? matureExpr : recentExpr;
   const steps = [];
-  if (days < 365) steps.push({ path: 'ext', expr: popularRangeExpr(365, MATURE_DAYS), meta: metaOf(365, 0, 0), useTags: true, filt: cfg });
+  [180, 365].filter(d => d > days).forEach(d => {
+    steps.push({ path: 'ext', expr: popularRangeExpr(d, MATURE_DAYS), meta: metaOf(d, 0, 0), useTags: true, filt: cfg });
+  });
   if (cfg.tags.length) steps.push({ path: 'tf', expr: baseRange, meta: metaOf(days, 0, 1), useTags: false, filt: cfg });
   if (cfg.customOn) steps.push({ path: 'rl', expr: baseRange, meta: metaOf(days, 1, 0), useTags: true, filt: variantCfg(cfg, metaOf(days, 1, 0)) });
   for (let i = 0; i < steps.length && cand.size < cfg.bagSize && !stopAll && !spent(); i++) {
     const s = steps[i];
     const r = await request(pageUrl(s.expr, 1, s.useTags), s.meta);
     if (!r || r.failed) continue;
-    addFrom(r.items, s.path, 0, s.filt);
+    addFrom(r.items, s.path, 0, s.filt, true);
   }
 
   if (!cand.size) {
@@ -1583,8 +1607,11 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   const maxRrf = list[0].rrf || 1e-9;
   const deduped = dedupeVariants(list, cfg.variantDedupe, cfg.artistCap);
   const sampled = deduped.map(it => {
-    // 归一化到 (0,1]：榜首 w=1、尾部 w≥0.05 —— rrf 绝对值只有 0.01 量级，不归一化抽样会退化
-    const w = Math.max(0.05, Math.min(1, it.rrf / maxRrf));
+    // 先归一化到 (0,1]，再取 4 次幂：rrf 绝对值只有 0.01 量级，不归一化抽样会退化；
+    // 但只归一化（1 次幂）时 45 张候选的 w 只落在 0.54~1.0，榜首进袋率约 43%、队尾约 26%，
+    // 人气偏好大半被随机淹没。4 次幂后榜首约 72%、队尾约 11%，方向才对。
+    const ratio = Math.max(0, Math.min(1, it.rrf / maxRrf));
+    const w = Math.max(0.05, Math.pow(ratio, 4));
     return { it, key: Math.pow(Math.random(), 1 / w) };
   }).sort((a, b) => b.key - a.key).map(x => x.it);
 
@@ -1593,6 +1620,22 @@ async function refillPopularBag(ctx, cfg, bag, pool, seen, badSet) {
   bag.popularSrc = { recent: st.recent.yield, mature: st.mature.yield, official: officialUsed ? 1 : 0, cand: list.length, req: requests };
   out.added = bag.items.length;
   return out;
+}
+
+// 人气袋局部重补：新候选排在前面，旧袋里没被看过/判坏的接在后面补足（去重，最多 size 张）
+function mergePopularItems(fresh, old, size, seen, badSet) {
+  const out = [];
+  const have = new Set();
+  const push = it => {
+    if (!it || !it.uid) return;
+    const id = String(it.uid);
+    if (have.has(id) || seen.has(id) || badSet.has(id)) return;
+    have.add(id);
+    out.push(it);
+  };
+  (fresh || []).forEach(push);
+  (old || []).forEach(push);
+  return out.slice(0, Math.max(1, Number(size) || 15));
 }
 
 // 机会式预补货：在「本来命中缓存、秒回」的那次渲染里，顺手把袋子补一点。
@@ -1606,7 +1649,7 @@ async function prefetchBag(ctx, cfg, sig) {
       resetSearchBackoff(bag);
       bag.searchRev = 3;
     }
-    const seen = loadSeen(ctx, readJSON(ctx, K.history) || [], null);
+    const seen = loadSeen(ctx, readJSON(ctx, K.history) || [], readJSON(ctx, K.shown) || null);
     const retries = readRetries(ctx);
     prepareBag(bag, seen, new Set(Object.keys(readBad(ctx))), retries);
     writeJSON(ctx, bagKey(cfg), bag);
