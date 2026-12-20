@@ -28,7 +28,7 @@
  * DEBUG       调试角标                                               默认 false
  * ================================================================ */
 
-const SCRIPT_VER = 'v8.5.1-lab';
+const SCRIPT_VER = 'v8.5.2-lab';
 
 // konachan 有两个域名：.net 是纯净镜像（只有 s），.com 才含 q/e。
 // 勾了擦边/工口就自动换 .com，只勾全年龄就用 .net。
@@ -229,9 +229,12 @@ export default async function (ctx) {
     if (it) { candidate = it; recycled = true; }
   }
 
-  // 短负缓存只代表暂时没找到，不代表全库穷尽；现有候选始终优先。
+  // 短负缓存只代表暂时没找到，不代表全库穷尽；现有候选始终优先：
+  // 退避只阻止「新的元数据搜索」，不阻止发袋里已经有的候选。
+  // 只有袋里也没货时才回放历史 —— 否则一进退避，每次刷新都被回放占住，
+  // 即使袋里还有没看过的新候选也会连出「库尽轮换」（与上面这句注释自相矛盾）。
   const exhaustCd = Number(bag.nextSearchAt || 0) > now;
-  if (!candidate && exhaustCd) {
+  if (!candidate && exhaustCd && !bag.items.length) {
     const it = recycleFromHistory(history, shown, badSet, cached, cfg);
     if (it) { candidate = it; recycled = true; }
   }
@@ -254,6 +257,7 @@ export default async function (ctx) {
       if (r.added > 0 && oldItems.length) {
         bag.items = mergePopularItems(bag.items, oldItems, cfg.bagSize, seen, badSet);
       }
+      bag.lastRefill = { a: r.added, r: r.requests, s: r.status || 0 };
       pool.sig = sig;
       writeJSON(ctx, poolKey, pool);
       writeJSON(ctx, bagKey(cfg), bag);
@@ -386,6 +390,9 @@ export default async function (ctx) {
     }
   }
 
+  // 调试用：非人气档的最近一次补袋结果（人气档在补袋分支里写）
+  if (searches > 0 && cfg.sort !== 'popular') bag.lastRefill = { a: bag.items.length, r: searches, s: errorStatus || 0 };
+
   if (searches > 0 || lastError) {
     // 人气补袋零候选/失败时即便旧袋还有货，也不算搜索成功 → 照样进短退避
     if (candidate && !recycled && !refillEmpty) resetSearchBackoff(bag);
@@ -497,7 +504,15 @@ export default async function (ctx) {
     searches,
     uiSig: uiSignature(cfg),
     sig,
-    at: now
+    at: now,
+    // DEBUG 诊断：袋余量 / 连续搜索落空次数 / 退避剩余分钟 / 最近一次补袋（added/requests/status）
+    // 看到「库尽轮换」时先看这里：袋>0 还回放才算异常；退>0 说明只是在退避期
+    dbg: {
+      bag: bag.items.length,
+      misses: Number(bag.searchMisses) || 0,
+      waitMin: Math.max(0, Math.ceil(((Number(bag.nextSearchAt) || 0) - Date.now()) / 60000)),
+      refill: bag.lastRefill || null
+    }
   };
 
   const cacheOk = writeJSON(ctx, K.cache + family, entry);
@@ -2061,10 +2076,12 @@ function buildWidget(entry, family, cfg, refreshAfter) {
       text: `${SCRIPT_VER} ${entry.site} ${entry.ar || '-'} ${cfg.ratioLabel} ${entry.rating || '-'}`
         + `${entry.sizeKb ? ' ' + entry.sizeKb + 'KB' : ''}`
         + ` ${cfg.sortLabel}${cfg.dateFilter ? '/' + cfg.periodLabel : ''}`
-        + (entry.recycled ? ' 库尽轮换' : '')
+        + (entry.recycled ? ' 回放' : '')
         + (entry.cacheFailed ? ' 缓存写入失败' : '')
         + `${entry.tagFallback ? ' ⚠标签' : ''}${entry.periodRelaxed ? ' ⚠时段' : ''}${entry.ratioRelaxed ? ' ⚠画幅' : ''}`
-        + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''} ${entry.searches}搜`,
+        + `${entry.queryTags ? ' 「' + entry.queryTags + '」' : ''} ${entry.searches}搜`
+        + (entry.dbg ? ` 袋${entry.dbg.bag} 错${entry.dbg.misses} 退${entry.dbg.waitMin}m`
+          + (entry.dbg.refill ? ` 补${entry.dbg.refill.a}/${entry.dbg.refill.r}${entry.dbg.refill.s ? '!' + entry.dbg.refill.s : ''}` : '') : ''),
       font: { size: 'caption2' },
       textColor: 'rgba(255,255,255,0.55)',
       maxLines: 1
